@@ -1,29 +1,32 @@
 #!/usr/bin/env python3
-"""Build an HTML photo gallery that shows each picture with its description.
+"""Build a self-contained web gallery of a picture folder, with descriptions.
 
-Descriptions are looked up, in order, from:
-  1. XMP dc:description (darktable etc.)
-  2. EXIF ImageDescription
-  3. EXIF UserComment
-  4. digiKam sidecar  <folder>/.comments/<file>.xml  <caption>
+Usage:  python3 gallery.py [SOURCE_DIR] [OUTPUT_DIR] [--title TITLE]
 
-Usage:  python3 gallery.py [SOURCE_DIR] [OUTPUT_DIR]
-Then open OUTPUT_DIR/index.html in a browser.
+OUTPUT_DIR gets one page per folder (OUTPUT_DIR/<folder>/index.html), web
+sized copies of the pictures (≤2000 px, sRGB, no metadata such as GPS) and
+thumbnails, plus a search page haku.html. All links are relative, so the
+folder can be copied as such to a web server. Re-running only redoes
+pictures that changed and removes pages/pictures of deleted ones.
+
+Folder names, descriptions and cover pictures come from each folder's
+kansio.txt (see folder_info). Picture descriptions are looked up from the
+.comments sidecar, XMP dc:description, EXIF ImageDescription and EXIF
+UserComment (see describe). This module is also the metadata library used by
+viewer.py and the other scripts.
 """
+from __future__ import annotations
+
 import html
 import json
-import os
 import re
 import sys
+import urllib.parse
 import xml.etree.ElementTree as ET
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 from PIL import Image, ImageOps
-
-SRC = Path(sys.argv[1] if len(sys.argv) > 1 else "~/Pictures/export").expanduser().resolve()
-OUT = Path(sys.argv[2] if len(sys.argv) > 2 else Path(__file__).parent / "gallery").resolve()
-THUMB = 480  # longest side of grid thumbnails, px
 
 XMP_DESC_ATTR = re.compile(r'dc:description="([^"]*)"')
 XMP_DESC_ELEM = re.compile(r"<dc:description>.*?<rdf:li[^>]*>(.*?)</rdf:li>", re.S)
@@ -205,30 +208,97 @@ def chosen_cover(d: Path) -> Path | None:
     return p if p.is_file() and d.resolve() in p.parents else None
 
 
-def process(path: Path) -> dict:
-    rel = path.relative_to(SRC)
-    thumb = OUT / "thumbs" / rel
-    with Image.open(path) as im:
-        desc, date = describe(path, im)
-        if not thumb.exists() or thumb.stat().st_mtime < path.stat().st_mtime:
-            thumb.parent.mkdir(parents=True, exist_ok=True)
-            im.draft("RGB", (THUMB * 2, THUMB * 2))  # fast JPEG downscale
-            t = ImageOps.exif_transpose(im).convert("RGB")
-            t.thumbnail((THUMB, THUMB))
-            t.save(thumb, "JPEG", quality=82)
-    return {
-        "name": path.name,
-        "thumb": os.path.relpath(thumb, OUT),
-        "full": path.as_uri(),
-        "desc": desc,
-        "date": date[:19],
-        "taken": date,
-    }
+# ---------------------------------------------------------------------------
+# Static gallery builder
+# ---------------------------------------------------------------------------
+
+IMG_EXT = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".webp"}
+THUMB = 480    # longest side of grid thumbnails, px
+WEB = 2000     # longest side of the big pictures, px
+MARKER = ".kuvagalleria"  # marks an output folder this script owns
+BIG, SMALL = "_k", "_p"   # per-folder subfolders for big pictures / thumbnails
 
 
-PAGE = """<!doctype html>
+def web_name(p: Path) -> str:
+    return p.name if p.suffix == ".jpg" else p.name + ".jpg"
+
+
+def scan(src: Path) -> dict:
+    """{folder: (subfolders, pictures)} for every folder that has pictures
+    somewhere below it; hidden entries and Google's unedited originals are
+    left out."""
+    tree = {}
+
+    def walk(d: Path) -> bool:
+        try:
+            entries = sorted(d.iterdir(), key=lambda x: natkey(x.name))
+        except OSError:
+            return False
+        subs, pics = [], []
+        for c in entries:
+            if c.name.startswith("."):
+                continue
+            if c.is_dir():
+                if walk(c):
+                    subs.append(c)
+            elif c.suffix.lower() in IMG_EXT and not has_edited_copy(c):
+                pics.append(c)
+        if subs or pics:
+            tree[d] = (subs, pics)
+            return True
+        return False
+
+    walk(src)
+    return tree
+
+
+def _to_srgb(im: Image.Image) -> Image.Image:
+    if im.mode in ("I;16", "I;16B", "I;16L", "I"):  # 16-bit greyscale scans
+        im = im.point(lambda v: v * (1 / 256)).convert("L")
+    icc = im.info.get("icc_profile")
+    if icc and im.mode in ("RGB", "CMYK", "L"):
+        try:
+            import io
+            from PIL import ImageCms
+            im = ImageCms.profileToProfile(im, ImageCms.ImageCmsProfile(io.BytesIO(icc)),
+                                           ImageCms.createProfile("sRGB"), outputMode="RGB")
+        except Exception:
+            pass
+    return im.convert("RGB")
+
+
+def render(job) -> tuple:
+    """Read one picture's description and date; (re)make its web copies if
+    they are missing or older than the picture. The copies carry no
+    metadata at all (no GPS position etc.)."""
+    src, big, small = job
+    try:
+        with Image.open(src) as im:
+            desc, taken = describe(src, im)
+            mtime = src.stat().st_mtime
+            if not (big.exists() and small.exists() and big.stat().st_mtime >= mtime
+                    and small.stat().st_mtime >= mtime):
+                im.draft("RGB", (WEB, WEB))
+                pic = _to_srgb(ImageOps.exif_transpose(im))
+                pic.thumbnail((WEB, WEB), Image.LANCZOS)
+                big.parent.mkdir(parents=True, exist_ok=True)
+                small.parent.mkdir(parents=True, exist_ok=True)
+                pic.save(big, "JPEG", quality=85, optimize=True, progressive=True)
+                pic.thumbnail((THUMB, THUMB), Image.LANCZOS)
+                pic.save(small, "JPEG", quality=80, optimize=True)
+        return desc, taken, ""
+    except Exception as e:
+        return "", "", f"{src}: {e}"
+
+
+def _url(*parts: str) -> str:
+    return "/".join(urllib.parse.quote(p) for p in parts if p)
+
+
+PAGE = r"""<!doctype html>
 <html lang="fi"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
 <title>__TITLE__</title>
 <style>
 :root{--bg:#f6f4f0;--fg:#1d1b18;--muted:#6b665e;--card:#fff;--line:#e2ddd4;--accent:#8a5a2b}
@@ -236,112 +306,220 @@ PAGE = """<!doctype html>
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.45 system-ui,sans-serif}
 header{position:sticky;top:0;z-index:5;background:var(--bg);border-bottom:1px solid var(--line);
-  padding:12px 20px;display:flex;flex-wrap:wrap;gap:12px;align-items:center}
-header h1{font-size:20px;margin:0 auto 0 0}
-header a{color:var(--accent);text-decoration:none}
-header input{padding:6px 10px;border:1px solid var(--line);border-radius:6px;background:var(--card);color:var(--fg);min-width:200px}
+  padding:12px 20px;display:flex;flex-wrap:wrap;gap:10px 16px;align-items:center}
+#crumbs{font-size:19px;font-weight:600;margin-right:auto}
+#crumbs a{color:var(--accent);text-decoration:none}
+header input[type=search]{padding:6px 10px;border:1px solid var(--line);border-radius:6px;background:var(--card);color:var(--fg);min-width:min(220px,100%)}
 header label{color:var(--muted);font-size:14px}
-main{padding:20px;display:grid;gap:18px;grid-template-columns:repeat(auto-fill,minmax(230px,1fr))}
+header a.all{color:var(--accent);font-size:14px;text-decoration:none}
+#intro{padding:16px 20px 0;max-width:900px}
+#intro:empty{display:none}
+#intro h1{margin:0;font-size:24px}
+#intro p{margin:4px 0 0;white-space:pre-line;color:var(--muted)}
+#msg{padding:12px 20px 0;color:var(--muted);font-size:14px}
+main{padding:16px 20px 24px;display:grid;gap:18px;grid-template-columns:repeat(auto-fill,minmax(220px,1fr))}
+@media (max-width:520px){main{grid-template-columns:repeat(2,1fr);gap:10px;padding:12px}header{padding:10px 12px}}
 .card{background:var(--card);border:1px solid var(--line);border-radius:8px;overflow:hidden;cursor:pointer;
   display:flex;flex-direction:column;text-decoration:none;color:inherit}
 .card img{width:100%;aspect-ratio:4/3;object-fit:contain;background:#0001;display:block}
-.card .cap{padding:8px 10px 10px;white-space:pre-line}
-.card .d{font-size:15px}
-.card .m{font-size:12px;color:var(--muted);margin-top:3px}
+.card .cap{padding:8px 10px 10px;white-space:pre-line;overflow-wrap:anywhere}
 .card .d:empty{display:none}
-.intro{padding:16px 20px 0;max-width:900px;white-space:pre-line;color:var(--muted)}
-.intro:empty{display:none}
-header h1 small{font-weight:400;color:var(--muted);font-size:14px;margin-left:8px}
+.card .m{font-size:12px;color:var(--muted);margin-top:3px}
+.card.dir .d{font-weight:600}
 #lb{position:fixed;inset:0;background:#000e;display:none;flex-direction:column;z-index:10}
 #lb.on{display:flex}
-#lb img{flex:1;min-height:0;object-fit:contain;width:100%;padding:16px 60px 0}
-#lb .cap{color:#eee;text-align:center;padding:14px 20px 20px;font-size:18px;white-space:pre-line}
-#lb .cap small{display:block;color:#aaa;font-size:13px;margin-top:4px}
-#lb button{position:absolute;top:50%;transform:translateY(-50%);background:none;border:0;color:#fff;font-size:44px;cursor:pointer;padding:10px}
+#lb:fullscreen{background:#000}
+#lb img{flex:1;min-height:0;object-fit:contain;width:100%;padding:16px 56px 0}
+@media (max-width:520px){#lb img{padding:8px 0 0}}
+#lb .cap{color:#eee;padding:12px 20px 16px;font-size:18px}
+#lb .row{display:grid;grid-template-columns:minmax(6em,1fr) minmax(0,4fr) minmax(6em,1fr);gap:16px;align-items:center}
+#lb .dt,#lb .fn{color:#aaa;font-size:13px;overflow-wrap:anywhere}
+#lb .fn{text-align:right}
+#lb .mid{text-align:center;white-space:pre-line;min-width:0}
+@media (max-width:700px){#lb .row{grid-template-columns:1fr 1fr}#lb .mid{grid-column:1/-1;order:-1}#lb .cap{font-size:16px}}
+#lb button{position:absolute;top:50%;transform:translateY(-50%);background:none;border:0;color:#fff;font-size:44px;cursor:pointer;padding:10px;text-shadow:0 0 6px #000}
 #lb .prev{left:4px}#lb .next{right:4px}
 #lb .close{top:28px;right:8px;font-size:32px}
+#lb .fs{top:28px;right:56px;font-size:26px;opacity:.7}
+#lb .fs:hover{opacity:1}
 </style></head><body>
-<header><h1>__HEADING__</h1>__CONTROLS__</header>
-<div class="intro">__INTRO__</div><main id="grid"></main>
+<header><nav id="crumbs"></nav>
+<input id="q" type="search" placeholder="Hae kuvateksteistä…">
+<label><input id="only" type="checkbox"> vain kuvatekstilliset</label>
+<a class="all" id="alllink" href="#">Hae kaikista kansioista →</a></header>
+<div id="intro"></div><div id="msg"></div><main id="grid"></main>
 <div id="lb"><img alt=""><div class="cap"></div>
 <button class="prev" aria-label="Edellinen">‹</button><button class="next" aria-label="Seuraava">›</button>
+<button class="fs" aria-label="Koko näyttö" title="Koko näyttö (F)">⛶</button>
 <button class="close" aria-label="Sulje">✕</button></div>
 <script>
-const DATA=__DATA__, MODE="__MODE__";
-const grid=document.getElementById('grid'), lb=document.getElementById('lb');
-const esc=s=>s.replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const D=__DATA__;
+const $=s=>document.querySelector(s), grid=$('#grid'), lb=$('#lb'), cap=lb.querySelector('.cap');
+const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const when=p=>(p.taken||'').slice(0,19);
 let shown=[], cur=0;
+
+$('#crumbs').innerHTML=D.crumbs.map((c,i)=>i<D.crumbs.length-1
+  ?`<a href="${esc(c.href)}">${esc(c.label)}</a>`:`<span>${esc(c.label)}</span>`).join(' / ');
+document.title=D.crumbs.at(-1).label;
+$('#alllink').href=D.search;
+if(D.isSearch){$('#alllink').hidden=true; $('#only').parentNode.hidden=true;}
+$('#intro').innerHTML=(D.title?`<h1>${esc(D.title)}</h1>`:'')+(D.about?`<p>${esc(D.about)}</p>`:'');
+
+function dirInfo(x){const a=[];
+  if(x.pics) a.push(`${x.pics} ${x.pics==1?'kuva':'kuvaa'}`);
+  if(x.subs) a.push(`${x.subs} ${x.subs==1?'kansio':'kansiota'}`);
+  return a.join(' · ');}
 function render(){
-  const q=(document.getElementById('q')?.value||'').toLowerCase();
-  const only=document.getElementById('only')?.checked;
-  shown=DATA.filter(p=>(!q||(p.desc+' '+p.name+' '+(p.folder||'')).toLowerCase().includes(q))&&(!only||p.desc));
-  grid.innerHTML=shown.map((p,i)=>MODE==='index'
-    ? `<a class="card" href="${esc(p.href)}"><img loading="lazy" src="${esc(p.thumb)}" alt=""><div class="cap"><div class="d">${esc(p.title||p.folder)}</div><div class="m">${p.title?esc(p.folder)+' · ':''}${p.count} kuvaa · ${p.described} kuvatekstiä</div></div></a>`
-    : `<div class="card" data-i="${i}"><img loading="lazy" src="${esc(p.thumb)}" alt="${esc(p.desc)}"><div class="cap"><div class="d">${esc(p.desc)}</div><div class="m">${[p.date,p.name].filter(Boolean).map(esc).join(' · ')}</div></div></div>`).join('');
+  const q=$('#q').value.trim().toLowerCase(), only=$('#only').checked;
+  if(D.isSearch && !q){grid.innerHTML=''; shown=[];
+    $('#msg').textContent=`Kirjoita hakusana. Haku käy läpi ${D.images.length} kuvatekstiä.`; return;}
+  shown=D.images.filter(p=>(!q||(p.desc+' '+p.name+' '+(p.folder||'')).toLowerCase().includes(q))&&(!only||p.desc));
+  const dirs=q?D.dirs.filter(x=>(x.name+' '+x.title).toLowerCase().includes(q)):D.dirs;
+  grid.innerHTML=dirs.map(x=>`<a class="card dir" href="${esc(x.href)}"><img loading="lazy" src="${esc(x.cover)}" alt="">
+      <div class="cap"><div class="d">${esc(x.title||'📁 '+x.name)}</div><div class="m">${x.title?'📁 '+esc(x.name)+' · ':''}${dirInfo(x)}</div></div></a>`).join('')
+   +shown.map((p,i)=>`<div class="card" data-i="${i}"><img loading="lazy" src="${esc(p.t)}" alt="${esc(p.desc)}">
+      <div class="cap"><div class="d">${esc(p.desc)}</div><div class="m">${[when(p),p.folder?'📁 '+p.folder:p.name].filter(Boolean).map(esc).join(' · ')}</div></div></div>`).join('');
+  const n=D.images.length, d=D.images.filter(x=>x.desc).length;
+  $('#msg').textContent=D.isSearch?`${shown.length} osumaa`:(q?`${shown.length} kuvaa löytyi`:(n?`${n} kuvaa, ${d} kuvatekstillä`:''));
 }
-function show(i){cur=(i+shown.length)%shown.length;const p=shown[cur];
-  lb.querySelector('img').src=p.full;
-  lb.querySelector('.cap').innerHTML=esc(p.desc||'')+`<small>${[p.date,p.name].filter(Boolean).map(esc).join(' · ')}</small>`;
+function show(i){cur=(i+shown.length)%shown.length; const p=shown[cur];
+  lb.querySelector('img').src=p.k;
+  cap.innerHTML=`<div class="row"><span class="dt">${esc(when(p))}</span><div class="mid">${esc(p.desc)}</div>`
+    +`<span class="fn">${esc(p.folder?p.folder+' / '+p.name:p.name)}</span></div>`;
+  if(shown.length>1) new Image().src=shown[(cur+1)%shown.length].k;  // preload the next one
   lb.classList.add('on');}
-grid.addEventListener('click',e=>{const c=e.target.closest('.card[data-i]');if(c)show(+c.dataset.i)});
+// Full screen when a picture is opened; Esc closes. ⛶ / F toggles.
+const fsOn=()=>{if(!document.fullscreenElement) lb.requestFullscreen?.().catch(()=>{});};
+const fsOff=()=>{if(document.fullscreenElement) document.exitFullscreen().catch(()=>{});};
+function closeLb(){lb.classList.remove('on'); fsOff();}
+document.addEventListener('fullscreenchange',()=>{if(!document.fullscreenElement&&lb.classList.contains('on'))lb.classList.remove('on');});
+grid.addEventListener('click',e=>{const c=e.target.closest('.card[data-i]');if(c){show(+c.dataset.i);fsOn();}});
 lb.querySelector('.prev').onclick=()=>show(cur-1);
 lb.querySelector('.next').onclick=()=>show(cur+1);
-lb.querySelector('.close').onclick=()=>lb.classList.remove('on');
+lb.querySelector('.close').onclick=closeLb;
+lb.querySelector('.fs').onclick=()=>document.fullscreenElement?fsOff():fsOn();
 document.addEventListener('keydown',e=>{if(!lb.classList.contains('on'))return;
-  if(e.key==='ArrowLeft')show(cur-1);else if(e.key==='ArrowRight')show(cur+1);else if(e.key==='Escape')lb.classList.remove('on');});
-document.querySelectorAll('header input').forEach(el=>el.addEventListener('input',render));
+  if(e.key==='ArrowLeft')show(cur-1);else if(e.key==='ArrowRight')show(cur+1);
+  else if(e.key==='Escape')closeLb();else if(e.key==='f'||e.key==='F')lb.querySelector('.fs').click();});
+let x0=null;  // swipe on phones and tablets
+lb.addEventListener('touchstart',e=>{x0=e.touches[0].clientX},{passive:true});
+lb.addEventListener('touchend',e=>{if(x0===null)return; const dx=e.changedTouches[0].clientX-x0; x0=null;
+  if(Math.abs(dx)>50) show(cur+(dx<0?1:-1));});
+$('#q').addEventListener('input',render); $('#only').addEventListener('change',render);
 render();
 </script></body></html>"""
 
 
-def page(title, heading, controls, data, mode, intro=""):
+def page(title: str, data: dict) -> str:
     return (PAGE.replace("__TITLE__", html.escape(title))
-                .replace("__INTRO__", html.escape(intro))
-                .replace("__HEADING__", heading)
-                .replace("__CONTROLS__", controls)
-                .replace("__MODE__", mode)
                 .replace("__DATA__", json.dumps(data, ensure_ascii=False).replace("</", "<\\/")))
 
 
-def main():
-    files = sorted(p for p in SRC.rglob("*")
-                   if p.suffix.lower() in (".jpg", ".jpeg")
-                   and not any(part.startswith(".") for part in p.relative_to(SRC).parts)
-                   and not has_edited_copy(p))
-    print(f"{len(files)} kuvaa kansiossa {SRC}")
-    OUT.mkdir(parents=True, exist_ok=True)
+def build(src: Path, out: Path, site_title: str = "") -> None:
+    if out.exists() and any(out.iterdir()) and not (out / MARKER).exists():
+        sys.exit(f"{out} ei ole tyhjä eikä aiemmin tehty galleria; valitse toinen kansio.")
+    out.mkdir(parents=True, exist_ok=True)
+    (out / MARKER).write_text("Tämän kansion tekee gallery.py; sen tiedostot voidaan korvata.\n")
+    if not (out / "robots.txt").exists():
+        (out / "robots.txt").write_text("User-agent: *\nDisallow: /\n")
+
+    tree = scan(src)
+    if not tree:
+        sys.exit(f"Ei kuvia: {src}")
+    jobs, where = [], {}
+    for d, (_, pics) in tree.items():
+        o = out / d.relative_to(src)
+        for p in pics:
+            jobs.append((p, o / BIG / web_name(p), o / SMALL / web_name(p)))
+            where[p] = len(jobs) - 1
+    print(f"{len(jobs)} kuvaa, {len(tree)} kansiota: {src}", flush=True)
     with ProcessPoolExecutor() as ex:
-        results = list(ex.map(process, files, chunksize=8))
+        results = list(ex.map(render, jobs, chunksize=4))
+    for _, _, err in results:
+        if err:
+            print("  virhe:", err)
 
-    folders: dict[str, list] = {}
-    for f, r in zip(files, results):
-        folders.setdefault(str(f.parent.relative_to(SRC)), []).append(r)
+    root_title = site_title or folder_info(src)[0] or "Kuva-albumit"
 
-    search = '<input id="q" type="search" placeholder="Hae kuvatekstistä…">'
-    index = []
-    for folder, items in sorted(folders.items(), key=lambda kv: natkey(kv[0])):
-        items.sort(key=lambda r: (not r["taken"], r["taken"], natkey(r["name"])))  # undated last
-        fname = "album-" + re.sub(r"[^\w.-]+", "_", folder) + ".html"
-        controls = (search + '<label><input id="only" type="checkbox"> vain kuvatekstilliset</label>'
-                    '<a href="index.html">← Kaikki albumit</a>')
-        title, about, _ = folder_info(SRC / folder)
-        chosen = chosen_cover(SRC / folder)
-        heading = (f"{html.escape(title)}<small>{html.escape(folder)}</small>" if title else html.escape(folder))
-        (OUT / fname).write_text(page(title or folder, heading, controls, items, "album", about), "utf-8")
-        cover = (next((r for r in items if chosen and r["name"] == chosen.name), None)
-                 or next((r for r in items if r["desc"]), items[0]))
-        index.append({"folder": folder, "title": title, "href": fname, "thumb": cover["thumb"], "count": len(items),
-                      "described": sum(1 for r in items if r["desc"]), "desc": " ".join([title, about] + [r["desc"] for r in items]),
-                      "name": ""})
+    def label(d: Path) -> str:
+        return folder_info(d)[0] or (root_title if d == src else d.name)
 
-    (OUT / "index.html").write_text(page("Kuva-albumit", "Kuva-albumit", search + '<a href="kuvatekstit.html">Kaikki kuvatekstit →</a>', index, "index"), "utf-8")
-    # A flat page of every captioned picture, searchable
-    allc = [dict(r, folder=k) for k, v in sorted(folders.items()) for r in v if r["desc"]]
-    (OUT / "kuvatekstit.html").write_text(
-        page("Kaikki kuvatekstit", "Kaikki kuvatekstit", search + '<a href="index.html">← Albumit</a>', allc, "album"), "utf-8")
+    def cover_of(d: Path):
+        c = chosen_cover(d)
+        if c and c in where:
+            return c
+        subs, pics = tree[d]
+        if pics:
+            return pics[0]
+        return cover_of(subs[0])
 
-    n = sum(1 for r in results if r["desc"])
-    print(f"{n}/{len(results)} kuvalla on kuvateksti. Avaa: {OUT / 'index.html'}")
+    produced = {out / MARKER, out / "robots.txt"}
+    everything = []
+    for d, (subs, pics) in tree.items():
+        rel = d.relative_to(src)
+        depth = len(rel.parts)
+        up = "../" * depth
+        crumbs, acc = [], src
+        crumbs.append({"label": root_title, "href": up + "index.html"})
+        for i, part in enumerate(rel.parts):
+            acc = acc / part
+            crumbs.append({"label": label(acc), "href": "../" * (depth - i - 1) + "index.html"})
+        dirs = []
+        for s in subs:
+            c = cover_of(s)
+            dirs.append({"name": s.name, "title": folder_info(s)[0], "href": _url(s.name, "index.html"),
+                         "cover": _url(*c.parent.relative_to(d).parts, SMALL, web_name(c)),
+                         "pics": len(tree[s][1]), "subs": len(tree[s][0])})
+        imgs = []
+        for p in pics:
+            desc, taken, _ = results[where[p]]
+            imgs.append({"name": p.name, "desc": desc, "taken": taken,
+                         "t": _url(SMALL, web_name(p)), "k": _url(BIG, web_name(p))})
+            produced.update((out / rel / BIG / web_name(p), out / rel / SMALL / web_name(p)))
+            if desc:
+                everything.append({"name": p.name, "desc": desc, "taken": taken,
+                                   "folder": " / ".join(label(src / Path(*rel.parts[:i + 1]))
+                                                        for i in range(depth)) or root_title,
+                                   "t": _url(*rel.parts, SMALL, web_name(p)),
+                                   "k": _url(*rel.parts, BIG, web_name(p))})
+        imgs.sort(key=lambda r: (not r["taken"], r["taken"], natkey(r["name"])))
+        title, about, _ = folder_info(d)
+        data = {"crumbs": crumbs, "title": title if d != src else "", "about": about,
+                "dirs": dirs, "images": imgs, "search": up + "haku.html"}
+        f = out / rel / "index.html"
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(page(label(d), data), "utf-8")
+        produced.add(f)
+
+    everything.sort(key=lambda r: (not r["taken"], r["taken"]))
+    (out / "haku.html").write_text(page("Haku", {
+        "crumbs": [{"label": root_title, "href": "index.html"}, {"label": "Haku", "href": ""}],
+        "title": "", "about": "", "dirs": [], "images": everything, "search": "", "isSearch": True}), "utf-8")
+    produced.add(out / "haku.html")
+
+    # Remove pages and pictures of folders/pictures that no longer exist.
+    removed = 0
+    for f in sorted(out.rglob("*"), reverse=True):
+        if f.is_file() and f not in produced and (f.name == "index.html" or f.parent.name in (BIG, SMALL)):
+            f.unlink()
+            removed += 1
+        elif f.is_dir() and not any(f.iterdir()):
+            f.rmdir()
+    n = sum(1 for r in results if r[0])
+    print(f"{n}/{len(jobs)} kuvalla on kuvateksti." + (f" Poistettiin {removed} vanhentunutta tiedostoa." if removed else "")
+          + f"\nValmis: {out / 'index.html'}")
+
+
+def main():
+    import argparse
+    ap = argparse.ArgumentParser(description="Tee kuvakansiosta verkkoon siirrettävä kuvagalleria.")
+    ap.add_argument("src", nargs="?", default="~/Pictures/export", help="kuvakansio (oletus ~/Pictures/export)")
+    ap.add_argument("out", nargs="?", default=str(Path(__file__).parent / "gallery"),
+                    help="tulos (oletus ~/ai/kuva/gallery); kopioi tämä kansio verkkopalvelimelle")
+    ap.add_argument("--title", default="", help="etusivun otsikko (oletus: kansio.txt tai 'Kuva-albumit')")
+    a = ap.parse_args()
+    build(Path(a.src).expanduser().resolve(), Path(a.out).expanduser().resolve(), a.title)
 
 
 if __name__ == "__main__":
