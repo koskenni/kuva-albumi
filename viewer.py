@@ -175,11 +175,11 @@ def save_description(p: Path, text: str) -> None:
     copies of the description that would otherwise still be shown (EXIF
     UserComment, IPTC caption, caption/note in .comments/<file>.xml) are
     cleared; the place is not touched. The file's modification
-    time is preserved.
+    time is updated, so syncing sees the change.
     """
     text = "\n".join(l.rstrip() for l in text.replace("\r", "").strip().split("\n"))
     v = html.escape(text, quote=False).replace("\n", "&#xa;")  # decoded by -E
-    args = ["exiftool", "-charset", "utf8", "-charset", "filename=utf8", "-E", "-P", "-m", "-q",
+    args = ["exiftool", "-charset", "utf8", "-charset", "filename=utf8", "-E", "-m", "-q",
             "-overwrite_original", f"-XMP-dc:Description={v}", f"-EXIF:ImageDescription={v}",
             f"-EXIF:XPComment={v}",
             "-EXIF:UserComment=", "-IPTC:Caption-Abstract=", str(p)]
@@ -214,11 +214,11 @@ def save_place(p: Path, place: str) -> None:
     The text goes into XMP Iptc4xmpCore:Location and IPTC Sub-location, the
     standard "sub-location" fields that digiKam, Lightroom and others read.
     The place in .comments/<file>.xml is cleared, so the file holds the only
-    copy. The file's modification time is preserved.
+    copy. The file's modification time is updated, so syncing sees the change.
     """
     place = " ".join(place.split())
     args = ["exiftool", "-charset", "utf8", "-charset", "filename=utf8", "-charset", "iptc=utf8",
-            "-P", "-m", "-q", "-overwrite_original",
+            "-m", "-q", "-overwrite_original",
             f"-XMP-iptcCore:Location={place}", f"-IPTC:Sub-location={place}"]
     if place:
         args.append("-IPTC:CodedCharacterSet=UTF8")
@@ -256,13 +256,13 @@ def save_taken(p: Path, value: str) -> None:
     A full time goes into EXIF DateTimeOriginal and the XMP date-taken
     fields. A bare date is written to XMP only (XMP allows a date without a
     time; EXIF does not), so no made-up time of day appears. Old sub-second
-    values are removed. The file's modification time is preserved.
+    values are removed. The file's modification time is updated.
     """
     if value and len(value) > 10:
         exif, xmp = value.replace("-", ":"), value.replace(" ", "T")
     else:
         exif, xmp = "", value
-    args = ["exiftool", "-charset", "utf8", "-charset", "filename=utf8", "-P", "-m", "-q",
+    args = ["exiftool", "-charset", "utf8", "-charset", "filename=utf8", "-m", "-q",
             "-overwrite_original", f"-EXIF:DateTimeOriginal={exif}", "-EXIF:SubSecTimeOriginal=",
             f"-XMP-exif:DateTimeOriginal={xmp}", f"-XMP-photoshop:DateCreated={xmp}", str(p)]
     r = subprocess.run(args, capture_output=True, text=True)
@@ -281,7 +281,7 @@ def save_changes(p: Path, text: str | None, taken: str | None,
         save_description(p, text)
     if place is not None:
         save_place(p, place)
-    with _lock:  # mtime is preserved, so drop cached metadata explicitly
+    with _lock:  # drop cached metadata (also when a quick edit keeps the same mtime)
         for k in [k for k in _meta_cache if k[0] == p]:
             del _meta_cache[k]
     new = meta(p)
