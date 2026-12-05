@@ -7,7 +7,7 @@ Starts a small web server on this computer (127.0.0.1 only) and opens the
 browser. Descriptions are read from the files every time a folder is opened,
 so edits to captions show up on reload. Subfolders can be browsed too.
 By default the viewer is read-only. With --edit, descriptions and the time
-taken can be edited in the full-size view (needs exiftool); every edit is
+taken and the place can be edited in the full-size view (needs exiftool); every edit is
 logged with the old text to ~/.local/share/kuva/muokkaukset.jsonl.
 Thumbnails are cached in ~/.cache/kuva-thumbs.
 """
@@ -32,7 +32,7 @@ from urllib.parse import parse_qs, urlparse
 
 from PIL import Image, ImageOps
 
-from gallery import chosen_cover, describe, has_edited_copy, folder_info, natkey, write_folder_info  # same caption lookup as the static gallery
+from gallery import chosen_cover, describe, has_edited_copy, folder_info, natkey, place_of, write_folder_info  # same caption lookup as the static gallery
 
 IMG_EXT = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".webp"}
 THUMB = 480
@@ -52,16 +52,17 @@ def safe(rel: str) -> Path | None:
     return p if p == ROOT or ROOT in p.parents else None
 
 
-def meta(p: Path) -> tuple[str, str]:
+def meta(p: Path) -> tuple[str, str, str]:
+    """(description, time taken, place)"""
     key = (p, p.stat().st_mtime_ns, _sidecar_mtime(p))
     with _lock:
         if key in _meta_cache:
             return _meta_cache[key]
     try:
         with Image.open(p) as im:
-            val = describe(p, im)
+            val = (*describe(p, im), place_of(p, im))
     except Exception:
-        val = ("", "")
+        val = ("", "", "")
     with _lock:
         _meta_cache[key] = val
     return val
@@ -118,8 +119,9 @@ def listing(d: Path) -> dict:
             dirs.append({"name": c.name, "title": title, "path": rel(c),
                          "cover": rel(first) if first else None, "pics": len(pics), "subs": len(subs)})
         elif c.suffix.lower() in IMG_EXT and not has_edited_copy(c):
-            desc, taken = meta(c)
-            imgs.append({"name": c.name, "path": rel(c), "desc": desc, "date": taken[:10], "taken": taken})
+            desc, taken, place = meta(c)
+            imgs.append({"name": c.name, "path": rel(c), "desc": desc, "date": taken[:10], "taken": taken,
+                         "place": place})
     # by time of exposure; pictures without one last, in name order
     imgs.sort(key=lambda r: (not r["taken"], r["taken"], natkey(r["name"])))
     title, about, cov = folder_info(d)
@@ -165,9 +167,6 @@ def as_jpeg(p: Path, size: int = 3000) -> bytes:
     return cf.read_bytes()
 
 
-PLACE = "📍 "
-
-
 def save_description(p: Path, text: str) -> None:
     """Write TEXT as the picture's description.
 
@@ -175,7 +174,7 @@ def save_description(p: Path, text: str) -> None:
     XPComment (shown as "Comments" in Windows file properties). Older
     copies of the description that would otherwise still be shown (EXIF
     UserComment, IPTC caption, caption/note in .comments/<file>.xml) are
-    cleared; a place in the .comments file is kept. The file's modification
+    cleared; the place is not touched. The file's modification
     time is preserved.
     """
     text = "\n".join(l.rstrip() for l in text.replace("\r", "").strip().split("\n"))
@@ -188,12 +187,17 @@ def save_description(p: Path, text: str) -> None:
     if r.returncode != 0:
         raise RuntimeError(r.stderr.strip() or "exiftool epäonnistui")
 
+    clear_sidecar(p, ("caption", "note"))
+
+
+def clear_sidecar(p: Path, tags: tuple) -> None:
+    """Empty the given fields in digiKam's .comments/<file>.xml, if any."""
     side = p.parent / ".comments" / (p.name + ".xml")
     if side.exists():
         try:
             tree = ET.parse(side)
             changed = False
-            for tag in ("caption", "note"):
+            for tag in tags:
                 e = tree.getroot().find(tag)
                 if e is not None and (e.text or "").strip():
                     e.text = ""
@@ -202,6 +206,26 @@ def save_description(p: Path, text: str) -> None:
                 tree.write(side, encoding="UTF-8", xml_declaration=True)
         except ET.ParseError:
             pass
+
+
+def save_place(p: Path, place: str) -> None:
+    """Write (or with '' clear) the place where the picture was taken.
+
+    The text goes into XMP Iptc4xmpCore:Location and IPTC Sub-location, the
+    standard "sub-location" fields that digiKam, Lightroom and others read.
+    The place in .comments/<file>.xml is cleared, so the file holds the only
+    copy. The file's modification time is preserved.
+    """
+    place = " ".join(place.split())
+    args = ["exiftool", "-charset", "utf8", "-charset", "filename=utf8", "-charset", "iptc=utf8",
+            "-P", "-m", "-q", "-overwrite_original",
+            f"-XMP-iptcCore:Location={place}", f"-IPTC:Sub-location={place}"]
+    if place:
+        args.append("-IPTC:CodedCharacterSet=UTF8")
+    r = subprocess.run(args + [str(p)], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError(r.stderr.strip() or "exiftool epäonnistui")
+    clear_sidecar(p, ("place",))
 
 
 
@@ -246,13 +270,17 @@ def save_taken(p: Path, value: str) -> None:
         raise RuntimeError(r.stderr.strip() or "exiftool epäonnistui")
 
 
-def save_changes(p: Path, text: str | None, taken: str | None) -> tuple[str, str]:
-    """Apply a description and/or date change; log it; return (desc, taken)."""
+def save_changes(p: Path, text: str | None, taken: str | None,
+                 place: str | None = None) -> tuple[str, str, str]:
+    """Apply a description, date and/or place change; log it; return
+    (desc, taken, place)."""
     old = meta(p)
     if taken is not None:
         save_taken(p, parse_taken(taken))
     if text is not None:
         save_description(p, text)
+    if place is not None:
+        save_place(p, place)
     with _lock:  # mtime is preserved, so drop cached metadata explicitly
         for k in [k for k in _meta_cache if k[0] == p]:
             del _meta_cache[k]
@@ -260,7 +288,8 @@ def save_changes(p: Path, text: str | None, taken: str | None) -> tuple[str, str
     EDIT_LOG.parent.mkdir(parents=True, exist_ok=True)
     with open(EDIT_LOG, "a", encoding="utf-8") as f:
         f.write(json.dumps({"time": datetime.now().isoformat(timespec="seconds"), "file": str(p),
-                            "old": old[0], "new": new[0], "old_taken": old[1], "new_taken": new[1]},
+                            "old": old[0], "new": new[0], "old_taken": old[1], "new_taken": new[1],
+                            "old_place": old[2], "new_place": new[2]},
                            ensure_ascii=False) + "\n")
     return new
 
@@ -319,14 +348,16 @@ class Handler(BaseHTTPRequestHandler):
             if p is None or not p.is_file() or p.suffix.lower() not in IMG_EXT:
                 self.send_error(HTTPStatus.NOT_FOUND)
                 return
-            text, taken = body.get("text"), body.get("taken")
+            text, taken, place = body.get("text"), body.get("taken"), body.get("place")
             if text is not None:
                 text = str(text)
+            if place is not None:
+                place = str(place)
             if taken is not None:
                 taken = str(taken)
                 parse_taken(taken)  # validate before writing anything
-            desc, taken = save_changes(p, text, taken)
-            self.send(json.dumps({"desc": desc, "taken": taken}, ensure_ascii=False).encode(),
+            desc, taken, place = save_changes(p, text, taken, place)
+            self.send(json.dumps({"desc": desc, "taken": taken, "place": place}, ensure_ascii=False).encode(),
                       "application/json")
         except (KeyError, TypeError, AttributeError):
             self.send_error(HTTPStatus.BAD_REQUEST)
@@ -450,7 +481,11 @@ main{padding:20px;display:grid;gap:18px;grid-template-columns:repeat(auto-fill,m
 #lb .tk{display:flex;flex-direction:column;gap:4px;font-size:13px;color:#aaa}
 #lb .tk input{font:inherit;font-size:15px;padding:6px 8px;border-radius:6px;border:1px solid #fff6;
   background:#111;color:#eee;width:100%;min-width:0;box-sizing:border-box}
-#lb .placehint{color:#aaa;font-size:14px;margin-top:6px}
+#lb .dtcol{display:flex;flex-direction:column;align-items:flex-start;gap:4px}
+#lb .pl{color:#aaa;font-size:13px}
+#lb .plrow{display:flex;gap:8px;align-items:center;width:min(760px,100%);margin:8px auto 0;font-size:14px;color:#aaa}
+#lb .plrow input{flex:1;min-width:0;font:inherit;font-size:16px;padding:6px 8px;border-radius:6px;border:1px solid #fff6;
+  background:#111;color:#eee}
 </style></head><body>
 <header><div id="crumbs"></div>
 <input id="q" type="search" placeholder="Hae kuvatekstistä…">
@@ -487,15 +522,17 @@ function dirInfo(x){const a=[];
   return a.join(' · ')||'tyhjä';}
 function render(){
   const q=$('#q').value.toLowerCase(), only=$('#only').checked;
-  shown=data.images.filter(p=>(!q||(p.desc+' '+p.name).toLowerCase().includes(q))&&(!only||p.desc));
+  shown=data.images.filter(p=>(!q||[p.desc,p.place,p.name].join(' ').toLowerCase().includes(q))&&(!only||p.desc));
   const dirs=q?data.dirs.filter(x=>(x.name+' '+x.title).toLowerCase().includes(q)):data.dirs;
   grid.innerHTML=dirs.map(x=>`<a class="card dir" href="#${enc(x.path)}">${x.cover
       ?`<img loading="lazy" src="/thumb?p=${enc(x.cover)}" alt="">`:'<div class="ph">📁</div>'}
       <div class="cap"><div class="d">${x.title?esc(x.title):'📁 '+esc(x.name)}</div><div class="m">${x.title?'📁 '+esc(x.name)+' · ':''}${dirInfo(x)}</div></div></a>`).join('')
    +shown.map((p,i)=>`<div class="card" data-i="${i}"><img loading="lazy" src="/thumb?p=${enc(p.path)}" alt="${esc(p.desc)}">
-      <div class="cap"><div class="d">${esc(p.desc)}</div><div class="m">${[when(p),p.name].filter(Boolean).map(esc).join(' · ')}</div></div></div>`).join('');
+      <div class="cap"><div class="d">${esc(p.desc)}</div><div class="m">${[when(p),plc(p),p.name].filter(Boolean).map(esc).join(' · ')}</div></div></div>`).join('');
 }
-const TOKEN="__TOKEN__", PLACE="📍 ";
+const TOKEN="__TOKEN__";
+// the place, unless the description already says it
+const plc=p=>p.place&&!(p.desc||'').toLowerCase().includes(p.place.toLowerCase())?'📍 '+p.place:'';
 const fbox=$('#folder');
 function showFolder(){
   fbox.innerHTML=(data.title?`<h2>${esc(data.title)}</h2>`:'')+(data.about?`<div class="about">${esc(data.about)}</div>`:'')
@@ -521,19 +558,20 @@ async function saveFolder(){const err=fbox.querySelector('.err');
   }catch(e){err.textContent='Tallennus epäonnistui: '+e.message}}
 const cap=lb.querySelector('.cap');
 let editing=false;
-const placeLines=d=>d.split('\n').filter(l=>l.startsWith(PLACE));
-const textLines=d=>d.split('\n').filter(l=>!l.startsWith(PLACE)).join('\n');
 
 const when=p=>(p.taken||'').slice(0,19);  // drop fractions of a second
-const row=(p,mid,dt)=>`<div class="row"><span class="dt">${dt??esc(when(p))}</span><div class="mid">${mid}</div><span class="fn">${esc(p.name)}</span></div>`;
+const row=(p,mid,dt)=>`<div class="row"><div class="dt">${dt??esc(when(p))}</div><div class="mid">${mid}</div><span class="fn">${esc(p.name)}</span></div>`;
 function caption(){const p=shown[cur]; editing=false;
   cap.innerHTML=row(p,`<span class="d">${esc(p.desc)}</span>`
-    +(TOKEN?'<button class="edit" title="Muokkaa kuvatekstiä ja kuvausaikaa">✎ Muokkaa</button>'
+    +(TOKEN?'<button class="edit" title="Muokkaa kuvatekstiä, kuvausaikaa ja paikkaa">✎ Muokkaa</button>'
       +(p.name===data.cover?'<span class="iscover">★ kansikuva</span>'
         :'<button class="setcover" title="Näytä tämä kuva kansion kuvana kansioluettelossa">☆ Kansikuvaksi</button>'):''),
-    TOKEN?`<button class="editdt" title="Muokkaa kuvausaikaa">${when(p)?esc(when(p))+' ✎':'+ lisää aika'}</button>`:undefined);
+    TOKEN?`<div class="dtcol"><button class="editdt" title="Muokkaa kuvausaikaa">${when(p)?esc(when(p))+' ✎':'+ lisää aika'}</button>`
+      +`<button class="editdt editpl" title="Muokkaa paikkaa">${p.place?'📍 '+esc(p.place)+' ✎':'+ lisää paikka'}</button></div>`
+      :esc(when(p))+(plc(p)?`<div class="pl">${esc(plc(p))}</div>`:''));
   cap.querySelector('.edit')?.addEventListener('click',()=>edit());
-  cap.querySelector('.editdt')?.addEventListener('click',()=>edit(true));
+  cap.querySelector('.editdt:not(.editpl)')?.addEventListener('click',()=>edit('taken'));
+  cap.querySelector('.editpl')?.addEventListener('click',()=>edit('place'));
   cap.querySelector('.setcover')?.addEventListener('click',setCover);}
 async function setCover(){const p=shown[cur], b=cap.querySelector('.setcover'); b.disabled=true;
   try{
@@ -546,32 +584,34 @@ async function setCover(){const p=shown[cur], b=cap.querySelector('.setcover'); 
 function show(i){cur=(i+shown.length)%shown.length;
   lb.querySelector('img').src='/img?p='+enc(shown[cur].path);
   caption(); lb.classList.add('on');}
-function edit(focusDate){const p=shown[cur]; editing=true;
-  const places=placeLines(p.desc);
-  cap.innerHTML=row(p,`<div style="width:100%"><textarea aria-label="Kuvateksti">${esc(textLines(p.desc))}</textarea>`
-    +(places.length?`<div class="placehint">${esc(places.join(', '))} (paikka säilyy)</div>`:'')
+function edit(focus){const p=shown[cur]; editing=true;
+  cap.innerHTML=row(p,`<div style="width:100%"><textarea aria-label="Kuvateksti">${esc(p.desc)}</textarea>`
+    +`<label class="plrow">📍 Paikka<input class="place" value="${esc(p.place||'')}" placeholder="esim. Lintukoto, Lohja"></label>`
     +`<div class="tools"><button class="save">Tallenna</button><button class="cancel">Peru</button><span class="err"></span></div>`
     +`<small>Ctrl+Enter tallentaa, Esc peruu</small></div>`,
     `<label class="tk">Kuvattu<input class="taken" value="${esc(when(p))}" placeholder="vvvv-kk-pp tt:mm" spellcheck="false"
       title="Esim. 2004-07-05 13:37, 5.7.2004 13.37 tai pelkkä päiväys. Tyhjä poistaa ajan."></label>`);
-  const ta=cap.querySelector('textarea'), ti=cap.querySelector('.taken');
-  if(focusDate){ti.focus(); ti.select();} else {ta.focus(); ta.setSelectionRange(ta.value.length,ta.value.length);}
+  const ta=cap.querySelector('textarea'), ti=cap.querySelector('.taken'), tp=cap.querySelector('.place');
+  if(focus==='taken'){ti.focus(); ti.select();} else if(focus==='place'){tp.focus(); tp.select();}
+  else {ta.focus(); ta.setSelectionRange(ta.value.length,ta.value.length);}
   cap.querySelector('.save').onclick=save; cap.querySelector('.cancel').onclick=caption;}
 const byTime=(a,b)=>(!a.taken-!b.taken)||(a.taken<b.taken?-1:a.taken>b.taken?1:0)
   ||a.name.localeCompare(b.name,'fi',{numeric:true,sensitivity:'base'});
 async function save(){const p=shown[cur], btn=cap.querySelector('.save'), err=cap.querySelector('.err');
   const text=cap.querySelector('textarea').value, taken=cap.querySelector('.taken').value.trim();
+  const place=cap.querySelector('.place').value.replace(/\s+/g,' ').trim();
   const body={p:p.path};
-  if(text.trim()!==textLines(p.desc).trim()) body.text=text;
+  if(text.trim()!==p.desc.trim()) body.text=text;
   if(taken!==when(p)) body.taken=taken;
-  if(!('text' in body)&&!('taken' in body)){caption();return}
+  if(place!==(p.place||'')) body.place=place;
+  if(Object.keys(body).length===1){caption();return}
   btn.disabled=true; btn.textContent='Tallennetaan…'; err.textContent='';
   try{
     const r=await fetch('/api/save',{method:'POST',headers:{'Content-Type':'application/json','X-Kuva-Token':TOKEN},
       body:JSON.stringify(body)});
     const j=await r.json().catch(()=>({}));
     if(!r.ok) throw new Error(j.error||('virhe '+r.status));
-    p.desc=j.desc; p.taken=j.taken; p.date=j.taken.slice(0,10);
+    p.desc=j.desc; p.taken=j.taken; p.place=j.place; p.date=j.taken.slice(0,10);
     data.images.sort(byTime); render();
     const n=data.images.length, d=data.images.filter(x=>x.desc).length;
     $('#msg').textContent=`${n} kuvaa, ${d} kuvatekstillä`;
@@ -596,7 +636,7 @@ lb.querySelector('.next').onclick=()=>show(cur+1);
 lb.querySelector('.close').onclick=closeLb;
 document.addEventListener('keydown',e=>{if(!lb.classList.contains('on'))return;
   if(editing){
-    if(e.key==='Enter'&&(e.ctrlKey||e.metaKey||e.target.classList.contains('taken'))){e.preventDefault();save();}
+    if(e.key==='Enter'&&(e.ctrlKey||e.metaKey||e.target.matches('.taken,.place'))){e.preventDefault();save();}
     else if(e.key==='Escape'){e.preventDefault();caption();}
     return;}
   if(e.key==='ArrowLeft')show(cur-1);else if(e.key==='ArrowRight')show(cur+1);else if(e.key==='Escape')closeLb();

@@ -12,7 +12,8 @@ pictures that changed and removes pages/pictures of deleted ones.
 Folder names, descriptions and cover pictures come from each folder's
 kansio.txt (see folder_info). Picture descriptions are looked up from the
 .comments sidecar, XMP dc:description, EXIF ImageDescription and EXIF
-UserComment (see describe). This module is also the metadata library used by
+UserComment (see describe); the place from XMP/IPTC location or the
+.comments sidecar (see place_of). This module is also the metadata library used by
 viewer.py and the other scripts.
 """
 from __future__ import annotations
@@ -30,6 +31,7 @@ from PIL import Image, ImageOps
 
 XMP_DESC_ATTR = re.compile(r'dc:description="([^"]*)"')
 XMP_DESC_ELEM = re.compile(r"<dc:description>.*?<rdf:li[^>]*>(.*?)</rdf:li>", re.S)
+XMP_LOCATION = re.compile(r'Iptc4xmpCore:Location(?:="([^"]*)"|>([^<]*)<)')
 
 
 def fix_mojibake(s: str) -> str:
@@ -136,22 +138,48 @@ def taken_date(sub, im: Image.Image) -> str:
     return v[:10].replace(":", "-") + v[10:].replace("T", " ")
 
 
+def embedded_place(im: Image.Image) -> str:
+    """Place stored inside the picture file: XMP Iptc4xmpCore:Location, else
+    the older IPTC Sub-location."""
+    m = XMP_LOCATION.search(_xmp(im))
+    if m and clean(m.group(1) or m.group(2)):
+        return clean(m.group(1) or m.group(2))
+    try:
+        from PIL import IptcImagePlugin
+        v = (IptcImagePlugin.getiptcinfo(im) or {}).get((2, 92))
+    except Exception:
+        return ""
+    if isinstance(v, list):
+        v = v[0] if v else b""
+    if isinstance(v, bytes):
+        try:
+            v = v.decode("utf-8")
+        except UnicodeDecodeError:
+            v = v.decode("latin-1")
+    return clean(v)
+
+
+def place_of(path: Path, im: Image.Image) -> str:
+    """Where the picture was taken: the place in the file, else the one in
+    digiKam's .comments sidecar; '' if none."""
+    return embedded_place(im) or sidecar(path).get("place", "")
+
+
 def describe(path: Path, im: Image.Image) -> tuple[str, str]:
     """Return (description, date). The description may have several lines:
-    .comments caption, embedded description, .comments note, .comments place —
-    duplicates left out."""
+    .comments caption, embedded description, .comments note — duplicates
+    left out. The place is separate (place_of)."""
     exif = im.getexif()
     sub = exif.get_ifd(0x8769)
     date = taken_date(sub, im)
 
     sc = sidecar(path)
     lines, seen = [], set()
-    for text, prefix in ((sc.get("caption"), ""), (embedded_description(im), ""),
-                         (sc.get("note"), ""), (sc.get("place"), "📍 ")):
+    for text in (sc.get("caption"), embedded_description(im), sc.get("note")):
         key = " ".join((text or "").lower().split())
         if key and key not in seen:
             seen.add(key)
-            lines.append((key, prefix + text))
+            lines.append((key, text))
     # leave out a line whose text is contained in a longer one
     keep = [t for k, t in lines if not any(k != k2 and k in k2 for k2, _ in lines)]
     return "\n".join(keep), date
@@ -268,13 +296,14 @@ def _to_srgb(im: Image.Image) -> Image.Image:
 
 
 def render(job) -> tuple:
-    """Read one picture's description and date; (re)make its web copies if
+    """Read one picture's description, date and place; (re)make its web copies if
     they are missing or older than the picture. The copies carry no
     metadata at all (no GPS position etc.)."""
     src, big, small = job
     try:
         with Image.open(src) as im:
             desc, taken = describe(src, im)
+            place = place_of(src, im)
             mtime = src.stat().st_mtime
             if not (big.exists() and small.exists() and big.stat().st_mtime >= mtime
                     and small.stat().st_mtime >= mtime):
@@ -286,9 +315,9 @@ def render(job) -> tuple:
                 pic.save(big, "JPEG", quality=85, optimize=True, progressive=True)
                 pic.thumbnail((THUMB, THUMB), Image.LANCZOS)
                 pic.save(small, "JPEG", quality=80, optimize=True)
-        return desc, taken, ""
+        return desc, taken, place, ""
     except Exception as e:
-        return "", "", f"{src}: {e}"
+        return "", "", "", f"{src}: {e}"
 
 
 def _url(*parts: str) -> str:
@@ -335,6 +364,7 @@ main{padding:16px 20px 24px;display:grid;gap:18px;grid-template-columns:repeat(a
 #lb .row{display:grid;grid-template-columns:minmax(6em,1fr) minmax(0,4fr) minmax(6em,1fr);gap:16px;align-items:center}
 #lb .dt,#lb .fn{color:#aaa;font-size:13px;overflow-wrap:anywhere}
 #lb .fn{text-align:right}
+#lb .pl{display:block;margin-top:2px}
 #lb .mid{text-align:center;white-space:pre-line;min-width:0}
 @media (max-width:700px){#lb .row{grid-template-columns:1fr 1fr}#lb .mid{grid-column:1/-1;order:-1}#lb .cap{font-size:16px}}
 #lb button{position:absolute;top:50%;transform:translateY(-50%);background:none;border:0;color:#fff;font-size:44px;cursor:pointer;padding:10px;text-shadow:0 0 6px #000}
@@ -357,6 +387,8 @@ const D=__DATA__;
 const $=s=>document.querySelector(s), grid=$('#grid'), lb=$('#lb'), cap=lb.querySelector('.cap');
 const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const when=p=>(p.taken||'').slice(0,19);
+// the place, unless the description already says it
+const plc=p=>p.place&&!(p.desc||'').toLowerCase().includes(p.place.toLowerCase())?'📍 '+p.place:'';
 let shown=[], cur=0;
 
 $('#crumbs').innerHTML=D.crumbs.map((c,i)=>i<D.crumbs.length-1
@@ -373,19 +405,19 @@ function dirInfo(x){const a=[];
 function render(){
   const q=$('#q').value.trim().toLowerCase(), only=$('#only').checked;
   if(D.isSearch && !q){grid.innerHTML=''; shown=[];
-    $('#msg').textContent=`Kirjoita hakusana. Haku käy läpi ${D.images.length} kuvatekstiä.`; return;}
-  shown=D.images.filter(p=>(!q||(p.desc+' '+p.name+' '+(p.folder||'')).toLowerCase().includes(q))&&(!only||p.desc));
+    $('#msg').textContent=`Kirjoita hakusana. Haku käy läpi ${D.images.length} kuvan tekstit ja paikat.`; return;}
+  shown=D.images.filter(p=>(!q||[p.desc,p.place,p.name,p.folder].join(' ').toLowerCase().includes(q))&&(!only||p.desc));
   const dirs=q?D.dirs.filter(x=>(x.name+' '+x.title).toLowerCase().includes(q)):D.dirs;
   grid.innerHTML=dirs.map(x=>`<a class="card dir" href="${esc(x.href)}"><img loading="lazy" src="${esc(x.cover)}" alt="">
       <div class="cap"><div class="d">${esc(x.title||'📁 '+x.name)}</div><div class="m">${x.title?'📁 '+esc(x.name)+' · ':''}${dirInfo(x)}</div></div></a>`).join('')
    +shown.map((p,i)=>`<div class="card" data-i="${i}"><img loading="lazy" src="${esc(p.t)}" alt="${esc(p.desc)}">
-      <div class="cap"><div class="d">${esc(p.desc)}</div><div class="m">${[when(p),p.folder?'📁 '+p.folder:p.name].filter(Boolean).map(esc).join(' · ')}</div></div></div>`).join('');
+      <div class="cap"><div class="d">${esc(p.desc)}</div><div class="m">${[when(p),plc(p),p.folder?'📁 '+p.folder:(plc(p)?'':p.name)].filter(Boolean).map(esc).join(' · ')}</div></div></div>`).join('');
   const n=D.images.length, d=D.images.filter(x=>x.desc).length;
   $('#msg').textContent=D.isSearch?`${shown.length} osumaa`:(q?`${shown.length} kuvaa löytyi`:(n?`${n} kuvaa, ${d} kuvatekstillä`:''));
 }
 function show(i){cur=(i+shown.length)%shown.length; const p=shown[cur];
   lb.querySelector('img').src=p.k;
-  cap.innerHTML=`<div class="row"><span class="dt">${esc(when(p))}</span><div class="mid">${esc(p.desc)}</div>`
+  cap.innerHTML=`<div class="row"><span class="dt">${esc(when(p))}${plc(p)?`<span class="pl">${esc(plc(p))}</span>`:''}</span><div class="mid">${esc(p.desc)}</div>`
     +`<span class="fn">${esc(p.folder?p.folder+' / '+p.name:p.name)}</span></div>`;
   if(shown.length>1) new Image().src=shown[(cur+1)%shown.length].k;  // preload the next one
   lb.classList.add('on');}
@@ -438,7 +470,7 @@ def build(src: Path, out: Path, site_title: str = "") -> None:
     print(f"{len(jobs)} kuvaa, {len(tree)} kansiota: {src}", flush=True)
     with ProcessPoolExecutor() as ex:
         results = list(ex.map(render, jobs, chunksize=4))
-    for _, _, err in results:
+    for *_, err in results:
         if err:
             print("  virhe:", err)
 
@@ -475,12 +507,12 @@ def build(src: Path, out: Path, site_title: str = "") -> None:
                          "pics": len(tree[s][1]), "subs": len(tree[s][0])})
         imgs = []
         for p in pics:
-            desc, taken, _ = results[where[p]]
-            imgs.append({"name": p.name, "desc": desc, "taken": taken,
+            desc, taken, place, _ = results[where[p]]
+            imgs.append({"name": p.name, "desc": desc, "taken": taken, "place": place,
                          "t": _url(SMALL, web_name(p)), "k": _url(BIG, web_name(p))})
             produced.update((out / rel / BIG / web_name(p), out / rel / SMALL / web_name(p)))
-            if desc:
-                everything.append({"name": p.name, "desc": desc, "taken": taken,
+            if desc or place:
+                everything.append({"name": p.name, "desc": desc, "taken": taken, "place": place,
                                    "folder": " / ".join(label(src / Path(*rel.parts[:i + 1]))
                                                         for i in range(depth)) or root_title,
                                    "t": _url(*rel.parts, SMALL, web_name(p)),
