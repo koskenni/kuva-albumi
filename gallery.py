@@ -251,7 +251,8 @@ def chosen_cover(d: Path) -> Path | None:
 #                                   (and nothing else); the full-access
 #                                   logins always may
 #   Kansikuva: 1979c/1979c-001.jpg  optional: cover picture
-#   1979c/1979c-001.jpg             one picture per line, relative to SRC
+#   1979c/1979c-001.jpg             one picture per line, relative to SRC;
+#                                   the album shows them in this order
 #   # ...                           comment
 #
 # The album's web address is kuvat/albumit/<name>/, <name> made from the file
@@ -750,7 +751,7 @@ def build(src: Path, out: Path, site_title: str = "", full_access: list[str] | N
                          "t": _url(SMALL, name), "k": _url(BIG, name)})
             if relp == a["cover"]:
                 cover_file = name
-        imgs.sort(key=lambda r: (not r["taken"], r["taken"], natkey(r["name"])))
+        # in the album file's order (the album's own order, not by date)
         if imgs and not cover_file:
             cover_file = imgs[0]["t"].split("/")[-1]
         shared = bool(a["viewers"]) and full_access is not None
