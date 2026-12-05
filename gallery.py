@@ -417,7 +417,9 @@ def page(title: str, data: dict) -> str:
 
 
 def build(src: Path, out: Path, site_title: str = "") -> None:
-    if out.exists() and any(out.iterdir()) and not (out / MARKER).exists():
+    # Hidden files such as .htaccess (password protection) may be there already.
+    if (out.exists() and any(not p.name.startswith(".") for p in out.iterdir())
+            and not (out / MARKER).exists()):
         sys.exit(f"{out} ei ole tyhjä eikä aiemmin tehty galleria; valitse toinen kansio.")
     out.mkdir(parents=True, exist_ok=True)
     (out / MARKER).write_text("Tämän kansion tekee gallery.py; sen tiedostot voidaan korvata.\n")

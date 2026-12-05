@@ -15,7 +15,8 @@ HOST=lakka.kapsi.fi
 LOCAL=$HOME/Pictures                         # master copies on this computer
 REMOTE=siilo/Kuvia                           # copy on lakka (relative to home)
 FOLDERS="roll export"                        # subfolders to copy; the gallery uses export
-WEB=sites/$TUNNUS.kapsi.fi/www/kuvat         # gallery folder → https://$TUNNUS.kapsi.fi/kuvat/
+SITE=/var/www/userhome/$TUNNUS/sites/$TUNNUS.kapsi.fi  # Kapsi web site (not ~/sites)
+WEB=$SITE/www/kuvat                          # gallery folder → https://$TUNNUS.kapsi.fi/kuvat/
 TITLE="Kuva-albumit"                         # front page title
 set -e
 
@@ -36,12 +37,12 @@ rsync -a --mkpath "$(dirname "$0")/gallery.py" "$TUNNUS@$HOST:bin/gallery.py"
 echo "3/3 Rakennetaan galleria palvelimella…"
 WWW=$(dirname "$WEB")
 if ! ssh "$TUNNUS@$HOST" "test -d '$WWW'"; then
-    echo "Verkkosivukansiota ~/$WWW ei vielä ole lakassa; galleriaa ei rakennettu."
+    echo "Verkkosivukansiota $WWW ei vielä ole lakassa; galleriaa ei rakennettu."
     echo "Kuvat on kuitenkin lähetetty. Aja tämä uudelleen, kun Kapsin ylläpito on tehnyt kansion."
     exit 0
 fi
 if ! ssh "$TUNNUS@$HOST" "test -f '$WEB/.htaccess'"; then
-    echo "Salasanasuojaus (~/$WEB/.htaccess) puuttuu; galleriaa ei rakennettu, jotta kuvat"
+    echo "Salasanasuojaus ($WEB/.htaccess) puuttuu; galleriaa ei rakennettu, jotta kuvat"
     echo "eivät näy kaikille. Tee ensin salasana (ohjeet: julkaise.sh-tiedoston lopussa)."
     exit 1
 fi
@@ -50,11 +51,14 @@ ssh "$TUNNUS@$HOST" "nice python3 bin/gallery.py '$REMOTE/export' '$WEB' --title
 echo "Valmis: https://$TUNNUS.kapsi.fi/kuvat/"
 
 # --- Salasanasuojaus (tehdään kerran lakassa) ---------------------------------
-#   mkdir -p ~/sites/TUNNUS.kapsi.fi/www/kuvat
-#   htpasswd -c ~/.htpasswd-kuvat family          # kysyy salasanan kahdesti
-#   cat > ~/sites/TUNNUS.kapsi.fi/www/kuvat/.htaccess <<EOF
+# Salasanatiedosto on sivuston kansiossa www-kansion vieressä, ei verkossa näkyvissä.
+#   S=/var/www/userhome/TUNNUS/sites/TUNNUS.kapsi.fi
+#   mkdir -p $S/www/kuvat
+#   htpasswd -c $S/.htpasswd-kuvat family          # kysyy salasanan kahdesti
+#   chmod 644 $S/.htpasswd-kuvat
+#   cat > $S/www/kuvat/.htaccess <<EOF
 #   AuthType Basic
 #   AuthName "Kuva-albumit"
-#   AuthUserFile $HOME/.htpasswd-kuvat
+#   AuthUserFile $S/.htpasswd-kuvat
 #   Require valid-user
 #   EOF
