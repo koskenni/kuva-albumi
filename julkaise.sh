@@ -18,6 +18,7 @@ FOLDERS="roll export"                        # subfolders to copy; the gallery u
 SITE=/var/www/userhome/$TUNNUS/sites/$TUNNUS.kapsi.fi  # Kapsi web site (not ~/sites)
 WEB=$SITE/www/kuvat                          # gallery folder → https://$TUNNUS.kapsi.fi/kuvat/
 TITLE="Kuva-albumit"                         # front page title
+KAIKKI="family"                                # logins that see everything (others only their albums)
 set -e
 
 # -a keeps times and includes hidden .comments folders and kansio.txt files.
@@ -48,11 +49,17 @@ if ! ssh "$TUNNUS@$HOST" "test -f '$WEB/.htaccess'"; then
     echo "eivät näy kaikille. Tee ensin salasana (ohjeet: julkaise.sh-tiedoston lopussa)."
     exit 1
 fi
-ssh "$TUNNUS@$HOST" "nice python3 bin/gallery.py '$REMOTE/export' '$WEB' --title '$TITLE'"
+ssh "$TUNNUS@$HOST" "nice python3 bin/gallery.py '$REMOTE/export' '$WEB' --title '$TITLE' --full-access '$KAIKKI'"
 
 echo "Valmis: https://$TUNNUS.kapsi.fi/kuvat/"
 
 # --- Salasanasuojaus (tehdään kerran lakassa) ---------------------------------
+# Albumin katsojat: kirjoita albumitiedostoon (export/.albumit/<nimi>.txt) rivi
+# "Katsojat: anna, pekka" ja tee jokaiselle tunnukselle salasana lakassa:
+#   htpasswd /var/www/userhome/TUNNUS/sites/TUNNUS.kapsi.fi/.htpasswd-kuvat anna
+# He näkevät vain osoitteen https://TUNNUS.kapsi.fi/kuvat/albumit/<nimi>/.
+# KAIKKI-tunnukset (yllä) näkevät kaiken.
+#
 # Salasanatiedosto on sivuston kansiossa www-kansion vieressä, ei verkossa näkyvissä.
 #   S=/var/www/userhome/TUNNUS/sites/TUNNUS.kapsi.fi
 #   mkdir -p $S/www/kuvat

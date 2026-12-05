@@ -20,7 +20,9 @@ from __future__ import annotations
 
 import html
 import json
+import os
 import re
+import shutil
 import sys
 import urllib.parse
 import xml.etree.ElementTree as ET
@@ -237,6 +239,142 @@ def chosen_cover(d: Path) -> Path | None:
 
 
 # ---------------------------------------------------------------------------
+# Albums
+# ---------------------------------------------------------------------------
+# An album is a text file SRC/.albumit/<name>.txt (SRC = the picture folder,
+# e.g. ~/Pictures/export). The pictures stay where they are; the album only
+# lists them:
+#
+#   Mökkikesät 1979–1985            line 1: the album's title
+#   Kesät Lintukodossa.             other text lines: description
+#   Katsojat: anna, pekka           optional: logins that may see this album
+#                                   (and nothing else); the full-access
+#                                   logins always may
+#   Kansikuva: 1979c/1979c-001.jpg  optional: cover picture
+#   1979c/1979c-001.jpg             one picture per line, relative to SRC
+#   # ...                           comment
+#
+# The album's web address is kuvat/albumit/<name>/, <name> made from the file
+# name (lower case, a–z, 0–9 and '-').
+
+ALBUM_DIR = ".albumit"
+ALBUM_WEB = "albumit"
+VIEWERS_PREFIX = "katsojat:"
+LOGIN_OK = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def album_slug(name: str) -> str:
+    s = name.lower().translate(str.maketrans({"å": "a", "ä": "a", "ö": "o", "ü": "u", "é": "e"}))
+    return re.sub(r"[^a-z0-9]+", "-", s).strip("-") or "albumi"
+
+
+def _is_pic_line(l: str) -> bool:
+    return Path(l).suffix.lower() in IMG_EXT
+
+
+def read_album(f: Path) -> dict:
+    """{title, about, viewers, cover, pics} from an album file; pics are
+    paths relative to the picture folder, in the file's order."""
+    title, about, viewers, cover, pics = "", [], [], "", []
+    for l in f.read_text("utf-8", errors="replace").replace("\r", "").split("\n"):
+        t = l.strip()
+        low = t.lower()
+        if not t or t.startswith("#"):
+            if title and about and not t.startswith("#"):
+                about.append("")
+            continue
+        if low.startswith(VIEWERS_PREFIX):
+            viewers += [v for v in re.split(r"[,\s]+", t[len(VIEWERS_PREFIX):]) if v]
+        elif low.startswith(COVER_PREFIX):
+            cover = t[len(COVER_PREFIX):].strip()
+        elif _is_pic_line(t):
+            if t not in pics:
+                pics.append(t)
+        elif not title:
+            title = t
+        else:
+            about.append(t)
+    return {"title": title or f.stem, "about": "\n".join(about).strip(), "viewers": viewers,
+            "cover": cover, "pics": pics}
+
+
+def album_files(base: Path) -> list[Path]:
+    d = base / ALBUM_DIR
+    return sorted(d.glob("*.txt"), key=lambda x: natkey(x.stem)) if d.is_dir() else []
+
+
+def album_set(f: Path, rel: str, add: bool) -> None:
+    """Add picture REL to album file F, or remove it."""
+    lines = f.read_text("utf-8", errors="replace").replace("\r", "").rstrip("\n").split("\n")
+    has = any(l.strip() == rel for l in lines)
+    if add and not has:
+        lines.append(rel)
+    elif not add and has:
+        lines = [l for l in lines if l.strip() != rel]
+    else:
+        return
+    f.write_text("\n".join(lines) + "\n", "utf-8")
+
+
+def new_album(base: Path, title: str) -> Path:
+    """Create an empty album file for TITLE; return its path."""
+    title = " ".join(title.split())
+    if not title:
+        raise ValueError("Anna albumille nimi")
+    d = base / ALBUM_DIR
+    d.mkdir(exist_ok=True)
+    slug, n = album_slug(title), 1
+    while (d / f"{slug}.txt").exists() or any(album_slug(x.stem) == slug for x in d.glob("*.txt")):
+        n += 1
+        slug = f"{album_slug(title)}-{n}"
+    f = d / f"{slug}.txt"
+    f.write_text(title + "\n", "utf-8")
+    return f
+
+
+def _hardlink(src: Path, dst: Path) -> None:
+    """Make DST another name for the file SRC (no extra space); copy if the
+    file system can't link."""
+    try:
+        if dst.exists() and os.path.samefile(src, dst):
+            return
+    except OSError:
+        pass
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(dst.name + ".tmp")
+    tmp.unlink(missing_ok=True)
+    try:
+        os.link(src, tmp)
+    except OSError:
+        shutil.copy2(src, tmp)
+    os.replace(tmp, dst)
+
+
+def _htaccess_conf(f: Path) -> dict:
+    conf = {}
+    try:
+        for l in f.read_text("utf-8").split("\n"):
+            parts = l.strip().split(None, 1)
+            if len(parts) == 2 and parts[0] in ("AuthUserFile", "AuthName"):
+                conf[parts[0]] = parts[1].strip().strip('"')
+            elif l.strip().lower().startswith("require "):
+                conf["Require"] = l.strip()
+    except OSError:
+        pass
+    return conf
+
+
+def _htaccess(conf: dict, users: list[str]) -> str:
+    return (f'AuthType Basic\nAuthName "{conf.get("AuthName") or "Kuva-albumit"}"\n'
+            f'AuthUserFile {conf["AuthUserFile"]}\nRequire user {" ".join(users)}\n')
+
+
+def _write_if_changed(f: Path, text: str) -> None:
+    if not f.exists() or f.read_text("utf-8", errors="replace") != text:
+        f.write_text(text, "utf-8")
+
+
+# ---------------------------------------------------------------------------
 # Static gallery builder
 # ---------------------------------------------------------------------------
 
@@ -376,6 +514,7 @@ main{padding:16px 20px 24px;display:grid;gap:18px;grid-template-columns:repeat(a
 <header><nav id="crumbs"></nav>
 <input id="q" type="search" placeholder="Hae kuvateksteistä…">
 <label><input id="only" type="checkbox"> vain kuvatekstilliset</label>
+<a class="all" id="albumlink" href="#" hidden></a>
 <a class="all" id="alllink" href="#">Hae kaikista kansioista →</a></header>
 <div id="intro"></div><div id="msg"></div><main id="grid"></main>
 <div id="lb"><img alt=""><div class="cap"></div>
@@ -396,6 +535,8 @@ $('#crumbs').innerHTML=D.crumbs.map((c,i)=>i<D.crumbs.length-1
 document.title=D.crumbs.at(-1).label;
 $('#alllink').href=D.search;
 if(D.isSearch){$('#alllink').hidden=true; $('#only').parentNode.hidden=true;}
+if(!D.search) $('#alllink').hidden=true;
+if(D.albums){const a=$('#albumlink'); a.href=D.albums.href; a.textContent=`Albumit (${D.albums.n}) →`; a.hidden=false;}
 $('#intro').innerHTML=(D.title?`<h1>${esc(D.title)}</h1>`:'')+(D.about?`<p>${esc(D.about)}</p>`:'');
 
 function dirInfo(x){const a=[];
@@ -409,7 +550,7 @@ function render(){
   shown=D.images.filter(p=>(!q||[p.desc,p.place,p.name,p.folder].join(' ').toLowerCase().includes(q))&&(!only||p.desc));
   const dirs=q?D.dirs.filter(x=>(x.name+' '+x.title).toLowerCase().includes(q)):D.dirs;
   grid.innerHTML=dirs.map(x=>`<a class="card dir" href="${esc(x.href)}"><img loading="lazy" src="${esc(x.cover)}" alt="">
-      <div class="cap"><div class="d">${esc(x.title||'📁 '+x.name)}</div><div class="m">${x.title?'📁 '+esc(x.name)+' · ':''}${dirInfo(x)}</div></div></a>`).join('')
+      <div class="cap"><div class="d">${esc(x.title||'📁 '+x.name)}</div><div class="m">${x.info!=null?esc(x.info):(x.title?'📁 '+esc(x.name)+' · ':'')+dirInfo(x)}</div></div></a>`).join('')
    +shown.map((p,i)=>`<div class="card" data-i="${i}"><img loading="lazy" src="${esc(p.t)}" alt="${esc(p.desc)}">
       <div class="cap"><div class="d">${esc(p.desc)}</div><div class="m">${[when(p),plc(p),p.folder?'📁 '+p.folder:(plc(p)?'':p.name)].filter(Boolean).map(esc).join(' · ')}</div></div></div>`).join('');
   const n=D.images.length, d=D.images.filter(x=>x.desc).length;
@@ -448,7 +589,12 @@ def page(title: str, data: dict) -> str:
                 .replace("__DATA__", json.dumps(data, ensure_ascii=False).replace("</", "<\\/")))
 
 
-def build(src: Path, out: Path, site_title: str = "") -> None:
+def build(src: Path, out: Path, site_title: str = "", full_access: list[str] | None = None) -> None:
+    """FULL_ACCESS: logins that may see everything. When given, the output
+    folder's .htaccess is rewritten to allow only them, and each album with
+    'Katsojat:' gets its own .htaccess allowing them and the album's logins."""
+    if (src / ALBUM_WEB).is_dir():
+        sys.exit(f"Kansion nimi {ALBUM_WEB} on varattu albumeille: {src / ALBUM_WEB}")
     # Hidden files such as .htaccess (password protection) may be there already.
     if (out.exists() and any(not p.name.startswith(".") for p in out.iterdir())
             and not (out / MARKER).exists()):
@@ -478,6 +624,24 @@ def build(src: Path, out: Path, site_title: str = "") -> None:
 
     def label(d: Path) -> str:
         return folder_info(d)[0] or (root_title if d == src else d.name)
+
+    def folder_label(d: Path) -> str:
+        rel = d.relative_to(src)
+        return " / ".join(label(src / Path(*rel.parts[:i + 1])) for i in range(len(rel.parts))) or root_title
+
+    albums = []
+    for f in album_files(src):
+        try:
+            a = read_album(f)
+        except OSError as e:
+            print(f"  virhe albumissa {f.name}: {e}")
+            continue
+        a["slug"] = album_slug(f.stem)
+        a["file"] = f.name
+        if any(a["slug"] == b["slug"] for b in albums):
+            print(f"  albumi {f.name} ohitetaan: sama verkko-osoite kuin toisella albumilla")
+            continue
+        albums.append(a)
 
     def cover_of(d: Path):
         c = chosen_cover(d)
@@ -513,14 +677,15 @@ def build(src: Path, out: Path, site_title: str = "") -> None:
             produced.update((out / rel / BIG / web_name(p), out / rel / SMALL / web_name(p)))
             if desc or place:
                 everything.append({"name": p.name, "desc": desc, "taken": taken, "place": place,
-                                   "folder": " / ".join(label(src / Path(*rel.parts[:i + 1]))
-                                                        for i in range(depth)) or root_title,
+                                   "folder": folder_label(d),
                                    "t": _url(*rel.parts, SMALL, web_name(p)),
                                    "k": _url(*rel.parts, BIG, web_name(p))})
         imgs.sort(key=lambda r: (not r["taken"], r["taken"], natkey(r["name"])))
         title, about, _ = folder_info(d)
         data = {"crumbs": crumbs, "title": title if d != src else "", "about": about,
                 "dirs": dirs, "images": imgs, "search": up + "haku.html"}
+        if d == src and albums:
+            data["albums"] = {"href": _url(ALBUM_WEB, "index.html"), "n": len(albums)}
         f = out / rel / "index.html"
         f.parent.mkdir(parents=True, exist_ok=True)
         f.write_text(page(label(d), data), "utf-8")
@@ -532,10 +697,104 @@ def build(src: Path, out: Path, site_title: str = "") -> None:
         "title": "", "about": "", "dirs": [], "images": everything, "search": "", "isSearch": True}), "utf-8")
     produced.add(out / "haku.html")
 
+    # --- albums: pages with their own (hard-linked) copies of the pictures
+    top_conf = _htaccess_conf(out / ".htaccess")
+    known = set()
+    if full_access is not None:
+        if not top_conf.get("AuthUserFile"):
+            sys.exit(f"{out / '.htaccess'}: salasanasuojaus (AuthUserFile) puuttuu; käyttöoikeuksia ei voi asettaa.")
+        try:
+            known = {l.split(":", 1)[0] for l in Path(top_conf["AuthUserFile"]).read_text().split("\n") if ":" in l}
+        except OSError as e:
+            sys.exit(f"Salasanatiedostoa ei voi lukea: {e}")
+        full = [u for u in full_access if LOGIN_OK.match(u)]
+        if not any(u in known for u in full):
+            sys.exit(f"Yhtäkään täyden pääsyn tunnusta ({', '.join(full_access)}) ei ole salasanatiedostossa; "
+                     "mitään ei muutettu, jotta kukaan ei lukittuisi ulos.")
+        for u in full:
+            if u not in known:
+                print(f"  huom: tunnusta {u} ei ole salasanatiedostossa")
+        _write_if_changed(out / ".htaccess", _htaccess(top_conf, full))
+    elif any(a["viewers"] for a in albums):
+        if "valid-user" in top_conf.get("Require", ""):
+            print("  VAROITUS: .htaccess sallii kaikki salasanalliset (valid-user); albumien katsojat näkisivät\n"
+                  "  koko gallerian. Aja gallery.py valitsimella --full-access (julkaise.sh tekee sen).")
+        else:
+            print("  huom: albumien katsojia ei asetettu (ei --full-access); jaetut albumit näkyvät vain täyden pääsyn tunnuksille")
+
+    aw = out / ALBUM_WEB
+    cards, missing = [], 0
+    for a in albums:
+        ad = aw / a["slug"]
+        imgs, used = [], set()
+        cover_file = ""
+        for relp in a["pics"]:
+            p = (src / relp)
+            if p not in where:
+                missing += 1
+                print(f"  albumissa {a['file']}: kuvaa ei löydy: {relp}")
+                continue
+            _, big, small = jobs[where[p]]
+            desc, taken, place, err = results[where[p]]
+            if err or not big.exists() or not small.exists():
+                continue
+            name = "_".join(Path(relp).parts[:-1] + (web_name(p),))
+            while name in used:
+                name = "_" + name
+            used.add(name)
+            _hardlink(big, ad / BIG / name)
+            _hardlink(small, ad / SMALL / name)
+            produced.update((ad / BIG / name, ad / SMALL / name))
+            imgs.append({"name": p.name, "desc": desc, "taken": taken, "place": place,
+                         "folder": folder_label(p.parent),
+                         "t": _url(SMALL, name), "k": _url(BIG, name)})
+            if relp == a["cover"]:
+                cover_file = name
+        imgs.sort(key=lambda r: (not r["taken"], r["taken"], natkey(r["name"])))
+        if imgs and not cover_file:
+            cover_file = imgs[0]["t"].split("/")[-1]
+        shared = bool(a["viewers"]) and full_access is not None
+        if shared:
+            crumbs = [{"label": a["title"], "href": ""}]   # its viewers may not open anything else
+        else:
+            crumbs = [{"label": root_title, "href": "../../index.html"},
+                      {"label": "Albumit", "href": "../index.html"}, {"label": a["title"], "href": ""}]
+        ad.mkdir(parents=True, exist_ok=True)
+        f = ad / "index.html"
+        f.write_text(page(a["title"], {"crumbs": crumbs, "title": a["title"], "about": a["about"], "dirs": [],
+                                       "images": imgs, "search": "" if shared else "../../haku.html"}), "utf-8")
+        produced.add(f)
+        if shared:
+            viewers = [v for v in a["viewers"] if LOGIN_OK.match(v)]
+            for v in a["viewers"]:
+                if not LOGIN_OK.match(v):
+                    print(f"  albumissa {a['file']}: kelvoton tunnus ohitetaan: {v!r}")
+                elif v not in known:
+                    print(f"  albumissa {a['file']}: tunnukselle {v} ei ole vielä salasanaa "
+                          f"(htpasswd {top_conf['AuthUserFile']} {v})")
+            users = list(dict.fromkeys(full + viewers))
+            _write_if_changed(ad / ".htaccess", _htaccess(top_conf, users))
+            produced.add(ad / ".htaccess")
+        n = len(imgs)
+        info = f"{n} {'kuva' if n == 1 else 'kuvaa'}" + (f" · 👥 {', '.join(a['viewers'])}" if a["viewers"] else "")
+        cards.append({"name": a["slug"], "title": a["title"], "href": _url(a["slug"], "index.html"),
+                      "cover": _url(a["slug"], SMALL, cover_file) if cover_file else "", "info": info,
+                      "pics": n, "subs": 0})
+    if albums:
+        aw.mkdir(parents=True, exist_ok=True)
+        f = aw / "index.html"
+        f.write_text(page("Albumit", {
+            "crumbs": [{"label": root_title, "href": "../index.html"}, {"label": "Albumit", "href": ""}],
+            "title": "", "about": "", "dirs": cards, "images": [], "search": "../haku.html"}), "utf-8")
+        produced.add(f)
+        print(f"{len(albums)} albumia" + (f", {missing} puuttuvaa kuvaa" if missing else "") + ".")
+
     # Remove pages and pictures of folders/pictures that no longer exist.
     removed = 0
     for f in sorted(out.rglob("*"), reverse=True):
-        if f.is_file() and f not in produced and (f.name == "index.html" or f.parent.name in (BIG, SMALL)):
+        if f.is_file() and f not in produced and (
+                f.name == "index.html" or f.parent.name in (BIG, SMALL) or f.name.endswith(".tmp")
+                or (f.name == ".htaccess" and aw in f.parents)):  # access of a removed/unshared album
             f.unlink()
             removed += 1
         elif f.is_dir() and not any(f.iterdir()):
@@ -552,8 +811,12 @@ def main():
     ap.add_argument("out", nargs="?", default=str(Path(__file__).parent / "gallery"),
                     help="tulos (oletus ~/ai/kuva/gallery); kopioi tämä kansio verkkopalvelimelle")
     ap.add_argument("--title", default="", help="etusivun otsikko (oletus: kansio.txt tai 'Kuva-albumit')")
+    ap.add_argument("--full-access", default=None, metavar="TUNNUKSET",
+                    help="pilkuin erotetut tunnukset, jotka näkevät kaiken; kirjoittaa .htaccess-tiedostot "
+                         "(galleriaan ja jaettuihin albumeihin)")
     a = ap.parse_args()
-    build(Path(a.src).expanduser().resolve(), Path(a.out).expanduser().resolve(), a.title)
+    full = None if a.full_access is None else [u for u in re.split(r"[,\s]+", a.full_access) if u]
+    build(Path(a.src).expanduser().resolve(), Path(a.out).expanduser().resolve(), a.title, full)
 
 
 if __name__ == "__main__":

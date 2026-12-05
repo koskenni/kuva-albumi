@@ -7,7 +7,7 @@ Starts a small web server on this computer (127.0.0.1 only) and opens the
 browser. Descriptions are read from the files every time a folder is opened,
 so edits to captions show up on reload. Subfolders can be browsed too.
 By default the viewer is read-only. With --edit, descriptions and the time
-taken and the place can be edited in the full-size view (needs exiftool); every edit is
+taken and the place can be edited in the full-size view, and pictures added to albums (needs exiftool); every edit is
 logged with the old text to ~/.local/share/kuva/muokkaukset.jsonl.
 Thumbnails are cached in ~/.cache/kuva-thumbs.
 """
@@ -32,7 +32,8 @@ from urllib.parse import parse_qs, urlparse
 
 from PIL import Image, ImageOps
 
-from gallery import chosen_cover, describe, has_edited_copy, folder_info, natkey, place_of, write_folder_info  # same caption lookup as the static gallery
+from gallery import (ALBUM_DIR, album_files, album_set, chosen_cover, describe, has_edited_copy, folder_info,
+                     natkey, new_album, place_of, read_album, write_folder_info)  # same caption lookup as the static gallery
 
 IMG_EXT = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".webp"}
 THUMB = 480
@@ -107,8 +108,71 @@ def cover(d: Path, depth: int = 4) -> Path | None:
     return None
 
 
+def album_base() -> Path:
+    """The folder whose .albumit holds the albums: the nearest one at or above
+    ROOT; else ~/Pictures/export when ROOT is inside it; else ROOT."""
+    for d in (ROOT, *ROOT.parents):
+        if (d / ALBUM_DIR).is_dir():
+            return d
+    exp = (Path.home() / "Pictures" / "export").resolve()
+    return exp if ROOT == exp or exp in ROOT.parents else ROOT
+
+
+def album_rel(p: Path) -> str | None:
+    base = album_base()
+    return p.relative_to(base).as_posix() if base in p.parents else None
+
+
+def albums_of(p: Path) -> dict:
+    rel = album_rel(p)
+    out = []
+    for f in album_files(album_base()):
+        try:
+            a = read_album(f)
+        except OSError:
+            continue
+        out.append({"file": f.name, "title": a["title"], "n": len(a["pics"]),
+                    "has": rel in a["pics"], "viewers": a["viewers"]})
+    return {"rel": rel, "base": str(album_base()), "albums": out}
+
+
+def album_counts() -> dict:
+    """{picture path relative to the album base: number of albums it is in}"""
+    n = {}
+    for f in album_files(album_base()):
+        try:
+            for r in read_album(f)["pics"]:
+                n[r] = n.get(r, 0) + 1
+        except OSError:
+            pass
+    return n
+
+
+def change_album(p: Path, file: str | None, title: str | None, add: bool) -> dict:
+    """Add picture P to an album (or remove it); a new album is made from
+    TITLE when FILE is not given. Logged to EDIT_LOG."""
+    rel = album_rel(p)
+    if rel is None:
+        raise ValueError(f"Albumeihin voi lisätä vain kuvia kansiosta {album_base()}")
+    d = album_base() / ALBUM_DIR
+    if file:
+        f = d / file
+        if "/" in file or not file.endswith(".txt") or not f.is_file():
+            raise ValueError(f"Albumia ei löydy: {file}")
+    else:
+        f = new_album(album_base(), title or "")
+    album_set(f, rel, add)
+    EDIT_LOG.parent.mkdir(parents=True, exist_ok=True)
+    with open(EDIT_LOG, "a", encoding="utf-8") as log:
+        log.write(json.dumps({"time": datetime.now().isoformat(timespec="seconds"), "file": str(p),
+                              "album": f.name, "added" if add else "removed": rel},
+                             ensure_ascii=False) + "\n")
+    return albums_of(p)
+
+
 def listing(d: Path) -> dict:
     dirs, imgs = [], []
+    counts = album_counts()
     for c in sorted(d.iterdir(), key=lambda x: natkey(x.name)):
         if c.name.startswith("."):
             continue
@@ -121,7 +185,7 @@ def listing(d: Path) -> dict:
         elif c.suffix.lower() in IMG_EXT and not has_edited_copy(c):
             desc, taken, place = meta(c)
             imgs.append({"name": c.name, "path": rel(c), "desc": desc, "date": taken[:10], "taken": taken,
-                         "place": place})
+                         "place": place, "albums": counts.get(album_rel(c), 0)})
     # by time of exposure; pictures without one last, in name order
     imgs.sort(key=lambda r: (not r["taken"], r["taken"], natkey(r["name"])))
     title, about, cov = folder_info(d)
@@ -329,7 +393,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(HTTPStatus.FORBIDDEN)
             return
         route = urlparse(self.path).path
-        if route not in ("/api/save", "/api/folder"):
+        if route not in ("/api/save", "/api/folder", "/api/album"):
             self.send_error(HTTPStatus.NOT_FOUND)
             return
         try:
@@ -347,6 +411,11 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if p is None or not p.is_file() or p.suffix.lower() not in IMG_EXT:
                 self.send_error(HTTPStatus.NOT_FOUND)
+                return
+            if route == "/api/album":
+                res = change_album(p, body.get("file") and str(body["file"]),
+                                   body.get("title") and str(body["title"]), bool(body.get("add", True)))
+                self.send(json.dumps(res, ensure_ascii=False).encode(), "application/json")
                 return
             text, taken, place = body.get("text"), body.get("taken"), body.get("place")
             if text is not None:
@@ -388,6 +457,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send(page.encode(), "text/html; charset=utf-8")
             elif p is None or not p.exists():
                 self.send_error(HTTPStatus.NOT_FOUND)
+            elif u.path == "/api/albums" and p.is_file():
+                self.send(json.dumps(albums_of(p), ensure_ascii=False).encode(), "application/json")
             elif u.path == "/api/list" and p.is_dir():
                 self.send(json.dumps(listing(p), ensure_ascii=False).encode(), "application/json")
             elif u.path == "/thumb" and p.is_file():
@@ -481,6 +552,14 @@ main{padding:20px;display:grid;gap:18px;grid-template-columns:repeat(auto-fill,m
 #lb .tk{display:flex;flex-direction:column;gap:4px;font-size:13px;color:#aaa}
 #lb .tk input{font:inherit;font-size:15px;padding:6px 8px;border-radius:6px;border:1px solid #fff6;
   background:#111;color:#eee;width:100%;min-width:0;box-sizing:border-box}
+#lb .cap button.albums{position:static;transform:none;font-size:14px;padding:4px 10px;border-radius:6px;
+  border:1px solid #fff3;background:none;color:#bbb;white-space:nowrap}
+#lb .cap button.albums:hover{background:#ffffff2a;color:#fff}
+#lb .alist{display:flex;flex-direction:column;gap:6px;align-items:flex-start;width:min(760px,100%);margin:0 auto;
+  max-height:40vh;overflow:auto;font-size:16px;text-align:left}
+#lb .alist label{cursor:pointer}
+#lb .alist small{color:#aaa}
+#lb .newalb{font:inherit;font-size:15px;padding:6px 8px;border-radius:6px;border:1px solid #fff6;background:#111;color:#eee;min-width:14em}
 #lb .dtcol{display:flex;flex-direction:column;align-items:flex-start;gap:4px}
 #lb .pl{color:#aaa;font-size:13px}
 #lb .plrow{display:flex;gap:8px;align-items:center;width:min(760px,100%);margin:8px auto 0;font-size:14px;color:#aaa}
@@ -565,14 +644,47 @@ function caption(){const p=shown[cur]; editing=false;
   cap.innerHTML=row(p,`<span class="d">${esc(p.desc)}</span>`
     +(TOKEN?'<button class="edit" title="Muokkaa kuvatekstiä, kuvausaikaa ja paikkaa">✎ Muokkaa</button>'
       +(p.name===data.cover?'<span class="iscover">★ kansikuva</span>'
-        :'<button class="setcover" title="Näytä tämä kuva kansion kuvana kansioluettelossa">☆ Kansikuvaksi</button>'):''),
+        :'<button class="setcover" title="Näytä tämä kuva kansion kuvana kansioluettelossa">☆ Kansikuvaksi</button>')
+      +`<button class="albums" title="Lisää kuva albumiin tai poista siitä">📚 ${p.albums?'Albumeissa: '+p.albums:'Albumiin'}</button>`:''),
     TOKEN?`<div class="dtcol"><button class="editdt" title="Muokkaa kuvausaikaa">${when(p)?esc(when(p))+' ✎':'+ lisää aika'}</button>`
       +`<button class="editdt editpl" title="Muokkaa paikkaa">${p.place?'📍 '+esc(p.place)+' ✎':'+ lisää paikka'}</button></div>`
       :esc(when(p))+(plc(p)?`<div class="pl">${esc(plc(p))}</div>`:''));
   cap.querySelector('.edit')?.addEventListener('click',()=>edit());
   cap.querySelector('.editdt:not(.editpl)')?.addEventListener('click',()=>edit('taken'));
   cap.querySelector('.editpl')?.addEventListener('click',()=>edit('place'));
-  cap.querySelector('.setcover')?.addEventListener('click',setCover);}
+  cap.querySelector('.setcover')?.addEventListener('click',setCover);
+  cap.querySelector('.albums')?.addEventListener('click',albumPanel);}
+async function albumPanel(){const p=shown[cur]; editing='album';
+  const r=await fetch('/api/albums?p='+enc(p.path)); const j=await r.json().catch(()=>null);
+  if(editing!=='album'||shown[cur]!==p) return;
+  if(!r.ok||!j){caption();return}
+  drawAlbums(p,j);}
+function drawAlbums(p,j){
+  p.albums=j.albums.filter(a=>a.has).length;
+  const list=j.rel===null?`<span>Albumeihin voi lisätä vain kuvia kansiosta ${esc(j.base)}</span>`
+    :(j.albums.length?j.albums.map(a=>`<label><input type="checkbox" data-f="${esc(a.file)}"${a.has?' checked':''}> ${esc(a.title)}
+      <small>(${a.n} ${a.n==1?'kuva':'kuvaa'}${a.viewers.length?' · 👥 '+esc(a.viewers.join(', ')):''})</small></label>`).join('')
+      :'<small>Ei vielä albumeita. Anna uudelle albumille nimi.</small>');
+  cap.innerHTML=row(p,`<div style="width:100%"><div class="alist">${list}</div>`
+    +`<div class="tools">${j.rel===null?'':'<input class="newalb" placeholder="Uusi albumi…"><button class="mk">Luo ja lisää kuva</button>'}`
+    +`<button class="done">Valmis</button><span class="err"></span></div><small>Esc sulkee</small></div>`);
+  const err=cap.querySelector('.err');
+  const post=async body=>{err.textContent='';
+    const r=await fetch('/api/album',{method:'POST',headers:{'Content-Type':'application/json','X-Kuva-Token':TOKEN},
+      body:JSON.stringify({p:p.path,...body})});
+    const k=await r.json().catch(()=>({}));
+    if(!r.ok) throw new Error(k.error||('virhe '+r.status));
+    return k;};
+  cap.querySelectorAll('.alist input').forEach(cb=>cb.addEventListener('change',async()=>{
+    cb.disabled=true;
+    try{drawAlbums(p,await post({file:cb.dataset.f,add:cb.checked}));}
+    catch(e){cb.checked=!cb.checked; cb.disabled=false; err.textContent='Ei onnistunut: '+e.message;}}));
+  const mk=async()=>{const t=cap.querySelector('.newalb').value.trim(); if(!t) return;
+    try{drawAlbums(p,await post({title:t,add:true}));}catch(e){err.textContent='Ei onnistunut: '+e.message;}};
+  cap.querySelector('.mk')?.addEventListener('click',mk);
+  cap.querySelector('.newalb')?.addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();mk();}});
+  cap.querySelector('.done').onclick=caption;
+  cap.querySelector('.newalb')?.focus();}
 async function setCover(){const p=shown[cur], b=cap.querySelector('.setcover'); b.disabled=true;
   try{
     const r=await fetch('/api/folder',{method:'POST',headers:{'Content-Type':'application/json','X-Kuva-Token':TOKEN},
@@ -635,13 +747,14 @@ lb.querySelector('.prev').onclick=()=>show(cur-1);
 lb.querySelector('.next').onclick=()=>show(cur+1);
 lb.querySelector('.close').onclick=closeLb;
 document.addEventListener('keydown',e=>{if(!lb.classList.contains('on'))return;
+  if(editing==='album'){if(e.key==='Escape'){e.preventDefault();caption();} return;}
   if(editing){
     if(e.key==='Enter'&&(e.ctrlKey||e.metaKey||e.target.matches('.taken,.place'))){e.preventDefault();save();}
     else if(e.key==='Escape'){e.preventDefault();caption();}
     return;}
   if(e.key==='ArrowLeft')show(cur-1);else if(e.key==='ArrowRight')show(cur+1);else if(e.key==='Escape')closeLb();
   else if(e.key==='f'||e.key==='F')fsToggle();});
-addEventListener('beforeunload',e=>{if(editing)e.preventDefault();});
+addEventListener('beforeunload',e=>{if(editing===true)e.preventDefault();});
 $('#q').addEventListener('input',render); $('#only').addEventListener('change',render);
 addEventListener('hashchange',()=>{$('#q').value='';closeLb();load();scrollTo(0,0)});
 load();
