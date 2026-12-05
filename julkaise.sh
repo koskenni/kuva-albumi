@@ -60,7 +60,8 @@ for log in sys.argv[3:]:
             side = p.parent / ".comments" / (p.name + ".xml")
             if side.exists():
                 out.add(str(side.relative_to(base)))
-print("\n".join(sorted(out)))
+if out:
+    print("\n".join(sorted(out)))
 EOF
     if [ -s "$EDITED" ]; then
         echo "    + $(grep -c . "$EDITED") muokattua tiedostoa lähetetään varmuuden vuoksi uudelleen"
