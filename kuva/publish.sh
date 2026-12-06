@@ -6,21 +6,23 @@
 # pictures with descriptions). They are copied to REMOTE on the server; the
 # gallery is made from its GALLERY subfolder into WEBDIR. The web copies are
 # separate, so the gallery can be rebuilt any time without touching the
-# pictures. Settings are in settings.conf next to this script (model:
-# settings.example.conf).
+# pictures. Settings are in ~/.config/kuva/settings.conf (model:
+# settings.example.conf next to this script).
 #
-#   sh ~/ai/kuva/publish.sh
+#   kuva-publish
 set -e
 DIR=$(cd "$(dirname "$0")" && pwd)
-if [ ! -f "$DIR/settings.conf" ]; then
-    echo "Settings missing: copy $DIR/settings.example.conf"
-    echo "to $DIR/settings.conf and fill in your own values."
+SETTINGS=$HOME/.config/kuva/settings.conf
+if [ ! -f "$SETTINGS" ]; then
+    echo "Settings missing. Make them with:"
+    echo "  mkdir -p ~/.config/kuva && cp '$DIR/settings.example.conf' $SETTINGS"
+    echo "and fill in your own values."
     exit 1
 fi
-. "$DIR/settings.conf"
+. "$SETTINGS"
 case " $FOLDERS " in
     *" $GALLERY "*) ;;
-    *) echo "settings.conf: GALLERY ($GALLERY) is not one of FOLDERS."; exit 1 ;;
+    *) echo "$SETTINGS: GALLERY ($GALLERY) is not one of FOLDERS."; exit 1 ;;
 esac
 
 # -a keeps times and includes hidden folders (.albums, .comments) and the

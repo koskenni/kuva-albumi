@@ -31,11 +31,11 @@ from pathlib import Path
 
 from PIL import Image, ImageOps
 
-SETTINGS_FILE = Path(__file__).resolve().parent / "settings.conf"
+SETTINGS_FILE = Path.home() / ".config" / "kuva" / "settings.conf"
 
 
 def settings() -> dict[str, str]:
-    """NAME=value lines of settings.conf next to this program (the same file
+    """NAME=value lines of ~/.config/kuva/settings.conf (the same file
     publish.sh reads, so shell syntax: quotes, # comments, $HOME and ~)."""
     import shlex
     out = {}
@@ -929,9 +929,9 @@ def main():
     import argparse
     ap = argparse.ArgumentParser(description="Make a web gallery of a picture folder.")
     ap.add_argument("src", nargs="?", default=str(picture_folder()),
-                    help="picture folder (default from settings.conf, else ~/Pictures/export)")
-    ap.add_argument("out", nargs="?", default=str(Path(__file__).parent / "gallery"),
-                    help="output folder (default: gallery next to this program); copy it to a web server")
+                    help="picture folder (default from ~/.config/kuva/settings.conf, else ~/Pictures/export)")
+    ap.add_argument("out", nargs="?", default="gallery",
+                    help="output folder (default: gallery in the current folder); copy it to a web server")
     ap.add_argument("--title", default="", help="front page title (default: folder.txt or 'Photo albums')")
     ap.add_argument("--full-access", default=None, metavar="LOGINS",
                     help="comma-separated logins that see everything; writes the .htaccess files "

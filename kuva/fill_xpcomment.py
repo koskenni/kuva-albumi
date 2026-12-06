@@ -19,8 +19,7 @@ from pathlib import Path
 
 from PIL import Image
 
-sys.argv, _args = sys.argv[:1], sys.argv[1:]  # gallery.py reads sys.argv on import
-from gallery import describe  # noqa: E402
+from .gallery import describe
 
 IMG_EXT = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".webp"}
 PLACE = "📍 "
@@ -49,6 +48,7 @@ def current_xpcomments(files) -> dict:
 
 
 def main():
+    _args = sys.argv[1:]
     dry = "--dry-run" in _args
     dirs = [Path(a).expanduser() for a in _args if a != "--dry-run"]
     if not dirs:

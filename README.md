@@ -21,30 +21,51 @@ Some features:
 The programs' labels and messages are in English; captions and other texts
 can be in any language.
 
-## Programs
+## Commands
 
-| File | What it does |
+| Command | What it does |
 |---|---|
-| `viewer.py` | Viewer and editor in the browser: captions, places, dates, folder descriptions, albums |
-| `gallery.py` | Makes a web gallery of a picture folder (also the library the other programs use) |
-| `publish.sh` | Copies the pictures to the web server and builds the gallery there |
-| `viewer.bat`, `publish.bat` | The same from a Windows computer over SSH |
-| `fill_xpcomment.py` | Copies the caption into the Windows "Comments" field (XPComment) |
-| `google_upload.py` | Uploads a folder to Google Photos with its captions |
-| `takeout_import.py` | Imports Google Photos albums from Takeout with their captions |
+| `kuva-viewer` | Viewer and editor in the browser: captions, places, dates, folder descriptions, albums |
+| `kuva-gallery` | Makes a web gallery of a picture folder |
+| `kuva-publish` | Copies the pictures to the web server and builds the gallery there |
+| `kuva-xpcomment` | Copies the caption into the Windows "Comments" field (XPComment) |
+| `kuva-google-upload` | Uploads a folder to Google Photos with its captions |
+| `kuva-takeout-import` | Imports Google Photos albums from Takeout with their captions |
+
+`viewer.bat` and `publish.bat` run the viewer and publishing from a Windows
+computer over SSH (see [Windows](#windows)).
 
 ## Installing
 
-You need Linux (or WSL on Windows), Python 3.9+, Pillow and ExifTool:
+You need Linux (or WSL on Windows), Python 3.9+ and ExifTool. ExifTool is
+not a Python program, so it is installed separately:
 
-    sudo apt install python3-pil libimage-exiftool-perl
+    sudo apt install pipx libimage-exiftool-perl
+    pipx install git+https://github.com/koskenni/kuva-albumi.git
+
+`pipx` puts the commands in `~/.local/bin` (run `pipx ensurepath` once if
+they aren't found). Pillow, the only Python library needed, comes along. To
+update later: `pipx upgrade kuva-albumi`.
+
+Then make the settings file and put your own values in it:
+
+    mkdir -p ~/.config/kuva
+    curl -o ~/.config/kuva/settings.conf https://raw.githubusercontent.com/koskenni/kuva-albumi/main/kuva/settings.example.conf
+
+Without it, the viewer and `kuva-gallery` use the folder
+`~/Pictures/export`; `kuva-publish` needs the settings.
+
+### Working on the programs
+
+To change the programs, clone the repository and install it in editable
+mode, so the commands use the files you edit:
+
     git clone https://github.com/koskenni/kuva-albumi.git ~/ai/kuva
-    cd ~/ai/kuva
-    cp settings.example.conf settings.conf
+    pipx install -e ~/ai/kuva
 
-Then put your own values in `settings.conf`. Without it, the viewer and
-`gallery.py` use the folder `~/Pictures/export`; `publish.sh` needs the
-settings.
+The programs also run straight from the clone without installing (with
+Pillow from `sudo apt install python3-pil`): `python3 ~/ai/kuva/viewer.py`
+starts the viewer and `sh ~/ai/kuva/julkaise.sh` publishes.
 
 ## Picture folders
 
@@ -71,13 +92,13 @@ The gallery folder also holds:
 | Place | XMP `Iptc4xmpCore:Location`, IPTC `Sub-location` |
 | Date taken | EXIF `DateTimeOriginal` and the XMP dates |
 
-Editing updates the file's modification time, so `publish.sh` (rsync)
+Editing updates the file's modification time, so `kuva-publish` (rsync)
 notices the changed pictures.
 
 ## The viewer
 
-    python3 viewer.py            # view only
-    python3 viewer.py --edit     # editing on
+    kuva-viewer            # view only
+    kuva-viewer --edit     # editing on
 
 It opens `http://127.0.0.1:8000/` in the browser and shows the picture
 folder of the settings, or the folder given on the command line. The server
@@ -119,26 +140,27 @@ with a text editor.
 
 ## The web gallery and publishing
 
-`gallery.py` turns the picture folder into a folder with a page for each
+`kuva-gallery` turns the picture folder into a folder with a page for each
 folder and album, a search page, and pictures scaled down for the web (at
 most 2000 pixels, without GPS data or other metadata). Running it again
 redoes only the pictures that changed.
 
-`publish.sh` does the whole publishing:
+`kuva-publish` does the whole publishing over SSH:
 
 1. Copies the pictures to the server with rsync. Deleted and changed
    pictures are moved into `deleted/<date>/` on the server, so they aren't
    lost.
-2. Copies `gallery.py` to the server.
+2. Copies `gallery.py` to the server (as `~/bin/gallery.py`).
 3. Builds the gallery on the server into the web folder.
 
+The server needs Python 3 and Pillow; `kuva` itself isn't installed there.
 Always publish from the computer that holds the master copies.
 
 ### Passwords (Apache, done once on the server)
 
 The gallery is shown only with a password. Make a password file outside the
 web folder and an `.htaccess` file in the gallery folder; the steps are at
-the end of `publish.sh`. A new login is added like this (**without** the
+the end of [`kuva/publish.sh`](kuva/publish.sh). A new login is added like this (**without** the
 `-c` option, which would empty the file):
 
     htpasswd /path/.htpasswd-kuvat anna
@@ -161,7 +183,7 @@ Syncthing).
 
 ## Other tools
 
-### Importing from Google Photos: `takeout_import.py`
+### Importing from Google Photos: `kuva-takeout-import`
 
 Brings Google Photos albums into the archive with the captions written in
 Google Photos. Google's own download (Takeout) leaves the captions in
@@ -173,7 +195,7 @@ separate `.json` files; this puts them into the pictures.
    unpack them).
 3. Try it first without writing anything:
 
-       python3 takeout_import.py ~/Downloads/takeout ~/Pictures/export/google --dry-run
+       kuva-takeout-import ~/Downloads/takeout ~/Pictures/export/google --dry-run
 
 4. Then run it without `--dry-run`.
 
@@ -199,15 +221,15 @@ Good to know:
   re-run.
 - BMP pictures are converted to PNG, because BMP can't hold a caption.
 
-### Uploading to Google Photos: `google_upload.py`
+### Uploading to Google Photos: `kuva-google-upload`
 
 Uploads one folder to Google Photos as a new album, with each picture's
 caption in Google's own caption field. This is needed because pictures
 uploaded in the browser show the caption inside the file only under
 "Other" in the picture's details.
 
-    python3 google_upload.py ~/Pictures/export/1979c --dry-run
-    python3 google_upload.py ~/Pictures/export/1979c
+    kuva-google-upload ~/Pictures/export/1979c --dry-run
+    kuva-google-upload ~/Pictures/export/1979c
 
 - The album's name is line 1 of the folder's `folder.txt`, or the folder
   name; `--album NAME` gives another.
@@ -230,14 +252,14 @@ steps if the client is missing):
 On the first run a browser opens for signing in. The permission asked for
 only allows adding photos, not reading or deleting them.
 
-### Captions for Windows: `fill_xpcomment.py`
+### Captions for Windows: `kuva-xpcomment`
 
 The viewer already writes the caption into the field that Windows shows as
 "Comments" in a file's properties. For pictures captioned earlier or with
 other programs, this copies the caption there (subfolders included):
 
-    python3 fill_xpcomment.py ~/Pictures/export --dry-run
-    python3 fill_xpcomment.py ~/Pictures/export
+    kuva-xpcomment ~/Pictures/export --dry-run
+    kuva-xpcomment ~/Pictures/export
 
 Each change is logged with the old value in
 `~/.local/share/kuva/xpcomment.jsonl`.

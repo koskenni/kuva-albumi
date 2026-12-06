@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kuva-albumi"
+dynamic = ["version"]
+description = "Captions, places and dates inside picture files; a password-protected static web gallery with albums"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Kimmo Koskenniemi" }]
+requires-python = ">=3.9"
+dependencies = ["Pillow"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Operating System :: POSIX :: Linux",
+    "Environment :: Web Environment",
+    "Topic :: Multimedia :: Graphics",
+]
+
+[project.urls]
+Homepage = "https://github.com/koskenni/kuva-albumi"
+
+[project.scripts]
+kuva-viewer = "kuva.viewer:main"
+kuva-gallery = "kuva.gallery:main"
+kuva-publish = "kuva.publish:main"
+kuva-xpcomment = "kuva.fill_xpcomment:main"
+kuva-google-upload = "kuva.google_upload:main"
+kuva-takeout-import = "kuva.takeout_import:main"
+
+[tool.setuptools]
+packages = ["kuva"]
+
+[tool.setuptools.package-data]
+kuva = ["publish.sh", "settings.example.conf"]
+
+[tool.setuptools.dynamic]
+version = { attr = "kuva.__version__" }

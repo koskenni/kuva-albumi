@@ -41,8 +41,7 @@ from pathlib import Path
 
 from PIL import Image
 
-sys.argv, _argv = sys.argv[:1], sys.argv[1:]  # gallery.py reads sys.argv on import
-from gallery import describe, folder_info, has_edited_copy, natkey  # noqa: E402
+from .gallery import describe, folder_info, has_edited_copy, natkey
 
 CONF = Path.home() / ".config/kuva"
 CLIENT = CONF / "google-client.json"
@@ -224,7 +223,7 @@ def main():
     ap.add_argument("dir")
     ap.add_argument("--album", help="album name (default: line 1 of folder.txt, or the folder name)")
     ap.add_argument("--dry-run", action="store_true", help="show what would be done, upload nothing")
-    a = ap.parse_args(_argv)
+    a = ap.parse_args()
     d = Path(a.dir).expanduser().resolve()
     if not d.is_dir():
         sys.exit(f"Not a folder: {d}")
