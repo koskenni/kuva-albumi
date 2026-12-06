@@ -7,8 +7,9 @@ REM Lopeta painamalla Ctrl+C tassa ikkunassa.
 set LINUX=koskenni@192.168.1.10
 set PORT=8100
 
-REM Selain avataan muutaman sekunnin kuluttua, kun yhteys on valmis.
-start "" /b cmd /c "timeout /t 4 /nobreak >nul & start http://127.0.0.1:%PORT%/"
+REM Selain avataan vasta, kun salasana on annettu ja yhteys on valmis
+REM (odotetaan enintaan 5 minuuttia).
+start "" /b powershell -NoProfile -NonInteractive -Command "$t=Get-Date; while (((Get-Date)-$t).TotalMinutes -lt 5) { $c=New-Object Net.Sockets.TcpClient; try { $c.Connect('127.0.0.1',%PORT%); $c.Close(); Start-Sleep 2; Start-Process 'http://127.0.0.1:%PORT%/'; break } catch { $c.Close(); Start-Sleep 1 } }"
 
 ssh -t -L %PORT%:127.0.0.1:%PORT% %LINUX% "python3 ~/ai/kuva/viewer.py ~/Pictures/export --edit --no-browser --port %PORT%"
 
