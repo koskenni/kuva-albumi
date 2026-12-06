@@ -5,7 +5,7 @@ Usage:  python3 google_upload.py DIR [--album NAME] [--dry-run]
 
 Google Photos puts descriptions that are inside the files under "Other";
 only its Library API can set the real description. This script uploads
-the pictures of DIR into a new album (named after line 1 of DIR/kansio.txt,
+the pictures of DIR into a new album (named after line 1 of DIR/folder.txt,
 or the folder name) in time-taken order, with each picture's description
 (the same text the viewer shows, without 📍 place lines). The uploaded copy
 leaves out the in-file description fields Google would otherwise show under
@@ -53,18 +53,18 @@ API = "https://photoslibrary.googleapis.com/v1"
 IMG_EXT = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".heic", ".tif", ".tiff", ".bmp"}
 PLACE = "📍 "
 
-SETUP = f"""Google-yhteyden asetukset puuttuvat ({CLIENT}).
+SETUP = f"""The Google connection settings are missing ({CLIENT}).
 
-Tee kerran:
- 1. Avaa https://console.cloud.google.com/ ja luo uusi projekti (esim. "kuva").
- 2. APIs & Services → Library → hae "Photos Library API" → Enable.
+Do this once:
+ 1. Open https://console.cloud.google.com/ and create a new project (e.g. "kuva").
+ 2. APIs & Services → Library → search "Photos Library API" → Enable.
  3. APIs & Services → OAuth consent screen (Google Auth Platform):
-      User type: External; sovelluksen nimi esim. "kuva"; oma sähköpostisi.
-      Audience → Test users → lisää oma Google-tilisi.
+      User type: External; app name e.g. "kuva"; your own email.
+      Audience → Test users → add your own Google account.
  4. APIs & Services → Credentials → Create credentials → OAuth client ID
       → Application type: Desktop app → Create → Download JSON.
- 5. Tallenna ladattu tiedosto nimellä {CLIENT}
-Aja sitten tämä komento uudelleen."""
+ 5. Save the downloaded file as {CLIENT}
+Then run this command again."""
 
 
 # ---------- OAuth (installed-app flow with PKCE, loopback redirect) ----------
@@ -126,7 +126,7 @@ def _sign_in(c) -> str:
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.end_headers()
-            self.wfile.write("<p>Valmis. Voit sulkea tämän välilehden.</p>".encode())
+            self.wfile.write("<p>Done. You can close this tab.</p>".encode())
 
     srv = http.server.HTTPServer(("127.0.0.1", 0), H)
     redirect = f"http://127.0.0.1:{srv.server_port}"
@@ -134,14 +134,14 @@ def _sign_in(c) -> str:
         "client_id": c["client_id"], "redirect_uri": redirect, "response_type": "code",
         "scope": SCOPE, "state": state, "code_challenge": challenge,
         "code_challenge_method": "S256", "access_type": "offline", "prompt": "consent"})
-    print("Kirjaudu Google-tilillesi selaimessa. Jos selain ei aukea, avaa:\n" + url, flush=True)
+    print("Sign in to your Google account in the browser. If no browser opens, open:\n" + url, flush=True)
     webbrowser.open(url)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     while "code" not in got and "error" not in got:
         time.sleep(0.2)
     srv.shutdown()
     if "error" in got:
-        sys.exit(f"Kirjautuminen peruttiin: {got['error']}")
+        sys.exit(f"Sign-in was cancelled: {got['error']}")
     r = json.load(_form(c["token_uri"], {
         "client_id": c["client_id"], "client_secret": c["client_secret"], "code": got["code"],
         "code_verifier": verifier, "redirect_uri": redirect, "grant_type": "authorization_code"}))
@@ -220,22 +220,22 @@ def pictures(d: Path):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Lähetä kansion kuvat Google Kuviin kuvateksteineen.")
+    ap = argparse.ArgumentParser(description="Upload a folder's pictures to Google Photos with their captions.")
     ap.add_argument("dir")
-    ap.add_argument("--album", help="albumin nimi (oletus: kansio.txt:n 1. rivi tai kansion nimi)")
-    ap.add_argument("--dry-run", action="store_true", help="näytä mitä tehtäisiin, älä lähetä")
+    ap.add_argument("--album", help="album name (default: line 1 of folder.txt, or the folder name)")
+    ap.add_argument("--dry-run", action="store_true", help="show what would be done, upload nothing")
     a = ap.parse_args(_argv)
     d = Path(a.dir).expanduser().resolve()
     if not d.is_dir():
-        sys.exit(f"Ei kansio: {d}")
+        sys.exit(f"Not a folder: {d}")
     title, about, _ = folder_info(d)
     album_name = a.album or title or d.name
 
     state = json.loads(STATE.read_text()) if STATE.exists() else {}
     st = state.setdefault(str(d), {"album": None, "uploaded": {}})
     pics = [r for r in pictures(d) if r[0].name not in st["uploaded"]]
-    print(f"Albumi: {album_name}\n{len(pics)} kuvaa lähetettävänä "
-          f"({len(st['uploaded'])} lähetetty jo aiemmin).", flush=True)
+    print(f"Album: {album_name}\n{len(pics)} pictures to upload "
+          f"({len(st['uploaded'])} uploaded earlier).", flush=True)
     if a.dry_run or not pics:
         for p, text, taken in pics:
             print(f"  {p.name}  {taken[:19] or '-'}  {text[:60]!r}")
@@ -251,7 +251,7 @@ def main():
         alb = api("albums", {"album": {"title": album_name[:500]}})
         st["album"] = alb["id"]
         save()
-        print(f"Luotiin albumi: {alb.get('productUrl', album_name)}", flush=True)
+        print(f"Created the album: {alb.get('productUrl', album_name)}", flush=True)
         if about:
             api(f"albums/{alb['id']}:addEnrichment",
                 {"newEnrichmentItem": {"textEnrichment": {"text": about[:1000]}},
@@ -262,7 +262,7 @@ def main():
         batch = pics[i:i + 50]
         items = []
         for p, text, _ in batch:
-            print(f"  lähetetään {p.name}", flush=True)
+            print(f"  uploading {p.name}", flush=True)
             items.append({"description": text, "simpleMediaItem": {"uploadToken": upload_bytes(p),
                                                                    "fileName": p.name}})
         r = api("mediaItems:batchCreate", {"albumId": st["album"], "newMediaItems": items})
@@ -273,9 +273,9 @@ def main():
                 done += 1
             else:
                 failed += 1
-                print(f"  EI ONNISTUNUT {p.name}: {res.get('status')}")
+                print(f"  FAILED {p.name}: {res.get('status')}")
         save()
-    print(f"Valmis: {done} kuvaa lähetetty" + (f", {failed} epäonnistui" if failed else "") + ".")
+    print(f"Done: {done} pictures uploaded" + (f", {failed} failed" if failed else "") + ".")
 
 
 if __name__ == "__main__":

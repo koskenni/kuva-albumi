@@ -1,182 +1,171 @@
-# Kuva — perhealbumi kuvatiedostoista verkkoon
+# Kuva — a family photo archive on the web, from the picture files
 
-*English summary at the end.*
+Small Python programs for a photo archive, e.g. scanned family pictures:
 
-Pienet Python-ohjelmat, joilla kuva-arkiston (esim. skannatut perhekuvat)
-kuvatekstit, paikat ja kuvausajat kirjoitetaan **kuvatiedostoihin itseensä**,
-kuvista tehdään **salasanalla suojattu verkkogalleria** tavalliselle
-webhotellille ja kuvia kootaan **albumeiksi** ilman kopioita.
+- **Captions, places and dates are written into the picture files
+  themselves**, so they travel with the pictures to other programs
+  (Windows Explorer, digiKam, Google Photos, …).
+- A **password-protected web gallery** is built from the pictures for
+  ordinary shared web hosting.
+- Pictures can be gathered into **albums** without copying them.
 
-- Ei tietokantaa eikä palvelinohjelmaa: galleria on tavallisia HTML-sivuja ja
-  kuvia, ja se toimii esimerkiksi Kapsin kaltaisessa webhotellissa, jossa on
-  Python ja Apache.
-- Kuvatekstit kulkevat kuvien mukana muihin ohjelmiin (Windowsin
-  Resurssienhallinta, digiKam, Google Kuvat jne.), koska ne ovat tiedostojen
-  omissa kentissä (XMP, EXIF, IPTC).
-- Albumeilla on oma järjestys ja kuvien väliin voi kirjoittaa otsikoita ja
-  muistoja. Albumin voi jakaa ihmisille, jotka eivät näe muuta galleriaa.
-- Käyttöliittymä ja viestit ovat suomeksi.
+Some features:
 
-## Ohjelmat
+- No database and no server program: the gallery is plain HTML pages and
+  pictures. It works on shared hosting that has Python and Apache.
+- Albums have their own order, and headings and memories can be written
+  between the pictures. An album can be shared with people who can't see
+  the rest of the gallery.
+- Every edit is logged with the old value, so nothing is lost.
 
-| Tiedosto | Tehtävä |
+The programs' labels and messages are in English; captions and other texts
+can be in any language.
+
+## Programs
+
+| File | What it does |
 |---|---|
-| `viewer.py` | Katselin ja muokkain selaimessa: kuvatekstit, paikat, kuvausajat, kansioiden kuvaukset, albumit |
-| `gallery.py` | Tekee kuvakansiosta verkkogallerian (myös muiden ohjelmien yhteinen kirjasto) |
-| `julkaise.sh` | Kopioi kuvat palvelimelle ja rakentaa gallerian siellä |
-| `katselin.bat`, `julkaise.bat` | Samat Windows-koneelta SSH:n kautta |
-| `fill_xpcomment.py` | Kopioi kuvatekstin Windowsin Kommentit-kenttään (XPComment) |
-| `google_upload.py` | Lähettää kansion Google Kuviin kuvateksteineen |
-| `takeout_import.py` | Tuo Google Kuvien albumit Takeoutista kuvateksteineen |
+| `viewer.py` | Viewer and editor in the browser: captions, places, dates, folder descriptions, albums |
+| `gallery.py` | Makes a web gallery of a picture folder (also the library the other programs use) |
+| `publish.sh` | Copies the pictures to the web server and builds the gallery there |
+| `viewer.bat`, `publish.bat` | The same from a Windows computer over SSH |
+| `fill_xpcomment.py` | Copies the caption into the Windows "Comments" field (XPComment) |
+| `google_upload.py` | Uploads a folder to Google Photos with its captions |
+| `takeout_import.py` | Imports Google Photos albums from Takeout with their captions |
 
-## Asennus
+## Installing
 
-Tarvitaan Linux (tai Windowsin WSL), Python 3.9+, Pillow ja ExifTool:
+You need Linux (or WSL on Windows), Python 3.9+, Pillow and ExifTool:
 
     sudo apt install python3-pil libimage-exiftool-perl
     git clone https://github.com/koskenni/kuva.git ~/ai/kuva
     cd ~/ai/kuva
-    cp asetukset.esimerkki.conf asetukset.conf
+    cp settings.example.conf settings.conf
 
-ja muuta `asetukset.conf`-tiedostoon omat tietosi. Ilman asetustiedostoa
-katselin ja `gallery.py` käyttävät kansiota `~/Pictures/export`;
-`julkaise.sh` tarvitsee asetukset.
+Then put your own values in `settings.conf`. Without it, the viewer and
+`gallery.py` use the folder `~/Pictures/export`; `publish.sh` needs the
+settings.
 
-## Kuvakansiot
+## Picture folders
 
-Ohjelmat olettavat, että kuvien **pääkopiot** ovat yhdellä koneella
-(asetus `KUVAT`, esim. `~/Pictures`). Galleria tehdään sen yhdestä
-alikansiosta (asetus `GALLERIA`, esim. `export`), jossa on valitut, käsitellyt
-kuvat vuosittain tai aiheittain alikansioissa. Muut alikansiot (esim. `roll`,
-alkuperäiset skannaukset) voidaan kopioida palvelimelle varmuuskopioksi.
+The programs assume that the **master copies** of the pictures are on one
+computer (setting `PICTURES`, e.g. `~/Pictures`). The gallery is made of one
+of its subfolders (setting `GALLERY`, e.g. `export`) holding the chosen,
+edited pictures in subfolders by year or topic. Other subfolders (e.g.
+`roll`, the original scans) can be copied to the server as a backup.
 
-Galleriakansiossa on lisäksi:
+The gallery folder also holds:
 
-- `<kansio>/kansio.txt` — kansion nimi ensimmäisellä rivillä, sen jälkeen
-  kuvaus ja halutessa rivi `Kansikuva: tiedosto.jpg`. Katselimella
-  muokattavissa.
-- `.albumit/<nimi>.txt` — albumit (ks. alla).
-- `.comments/<kuva>.xml` — digiKamin vanhat sivutiedostot luetaan, jos
-  kuvassa itsessään ei ole tekstiä; katselin siirtää tekstin kuvaan, kun
-  sitä muokataan.
+- `<folder>/folder.txt`: the folder's name on line 1, then a description,
+  and optionally a line `Cover: picture.jpg`. It can be edited in the viewer.
+- `.albums/<name>.txt`: the albums (see below).
+- `.comments/<picture>.xml`: digiKam's old sidecar files are read when the
+  picture itself has no text. The viewer moves the text into the picture
+  when it is edited.
 
-### Mihin tiedot tallennetaan
+### Where the data is stored
 
-| Tieto | Kentät |
+| Data | Fields |
 |---|---|
-| Kuvateksti | XMP `dc:description`, EXIF `ImageDescription` ja `XPComment` (Windowsin Kommentit); vanhat kopiot (EXIF `UserComment`, IPTC-kuvateksti, `.comments`) tyhjennetään |
-| Paikka | XMP `Iptc4xmpCore:Location`, IPTC `Sub-location` |
-| Kuvausaika | EXIF `DateTimeOriginal` ja XMP-päivämäärät |
+| Caption | XMP `dc:description`, EXIF `ImageDescription` and `XPComment` (Windows "Comments"); old copies (EXIF `UserComment`, IPTC caption, `.comments`) are cleared |
+| Place | XMP `Iptc4xmpCore:Location`, IPTC `Sub-location` |
+| Date taken | EXIF `DateTimeOriginal` and the XMP dates |
 
-Muokkaus päivittää tiedoston muutosajan, joten `julkaise.sh` (rsync)
-huomaa muuttuneet kuvat.
+Editing updates the file's modification time, so `publish.sh` (rsync)
+notices the changed pictures.
 
-## Katselin
+## The viewer
 
-    python3 viewer.py            # vain katselu
-    python3 viewer.py --edit     # muokkaus käytössä
+    python3 viewer.py            # view only
+    python3 viewer.py --edit     # editing on
 
-Avaa selaimeen osoitteen `http://127.0.0.1:8000/` ja näyttää asetusten
-kuvakansion (tai komennolla annetun kansion). Palvelin näkyy vain omalle
-koneelle. Muokattavat asiat:
+It opens `http://127.0.0.1:8000/` in the browser and shows the picture
+folder of the settings, or the folder given on the command line. The server
+is visible only to this computer. You can edit:
 
-- kuvateksti, paikka ja kuvausaika (koko kuvan näkymässä)
-- kansion nimi, kuvaus ja kansikuva
-- albumit: 📚-painikkeella kuva albumiin, 📚 Albumit -näkymässä kuvien
-  järjestys (vetämällä tai nuolilla) sekä tekstit kuvien väliin
+- a picture's caption, place and date taken (in the full-size view);
+- a folder's name, description and cover picture;
+- albums: the 📚 button adds a picture to an album, and the 📚 Albums view
+  changes the order (by dragging or with arrows) and adds texts between
+  the pictures.
 
-Jokainen muutos kirjataan vanhoine arvoineen tiedostoon
-`~/.local/share/kuva/muokkaukset.jsonl`, joten mitään ei menetetä.
+Every change is logged with the old values in
+`~/.local/share/kuva/edits.jsonl`.
 
-## Albumit
+## Albums
 
-Albumi on tekstitiedosto `GALLERIA/.albumit/<nimi>.txt`. Kuvat pysyvät
-paikallaan; albumi vain luettelee ne:
+An album is a text file `GALLERY/.albums/<name>.txt`. The pictures stay
+where they are; the album only lists them:
 
-    Mökkikesät 1979–1985
-    Katsojat: anna, pekka
-    Kansikuva: 1979c/1979c-001.jpg
+    Summers at the cottage
+    Viewers: anna, pekka
+    Cover: 1979c/1979c-001.jpg
 
-    # Kesä 1979
-    Muistoja **Lintukodosta**.
+    # Summer 1979
+    Memories of **the lake**.
 
     1979c/1979c-001.jpg
     1979c/1979c-002.jpg
 
-- 1. rivi on albumin nimi.
-- `Katsojat:` (valinnainen) — tunnukset, jotka näkevät tämän albumin
-  mutta eivät mitään muuta.
-- `Kansikuva:` (valinnainen).
-- Kuvat ja tekstit näytetään tiedoston järjestyksessä. Teksteissä toimii
-  pieni osa Markdownia: `# ` ja `## ` otsikot, tyhjä rivi kappaleiden
-  välissä, `**lihavointi**`, `*kursiivi*`.
+- Line 1 is the album's name.
+- `Viewers:` (optional): logins that may see this album but nothing else.
+- `Cover:` (optional): the cover picture.
+- Pictures and texts are shown in the file's order. Texts can use a little
+  Markdown: `# ` and `## ` headings, a blank line between paragraphs,
+  `**bold**` and `*italic*`.
 
-Albumia on helpointa muokata katselimella, mutta tiedostoa voi muokata myös
-tekstieditorilla.
+Albums are easiest to edit in the viewer, but the file can also be edited
+with a text editor.
 
-## Verkkogalleria ja julkaisu
+## The web gallery and publishing
 
-`gallery.py` tekee kuvakansiosta kansion, jossa on sivu kustakin kansiosta
-ja albumista, hakusivu sekä verkkoon pienennetyt kuvat (enintään 2000
-pikseliä, ilman GPS-tietoja ym.). Uudelleenajo käsittelee vain muuttuneet
-kuvat.
+`gallery.py` turns the picture folder into a folder with a page for each
+folder and album, a search page, and pictures scaled down for the web (at
+most 2000 pixels, without GPS data or other metadata). Running it again
+redoes only the pictures that changed.
 
-`julkaise.sh` tekee koko julkaisun:
+`publish.sh` does the whole publishing:
 
-1. kopioi kuvat palvelimelle rsyncillä (poistetut ja muuttuneet kuvat
-   siirtyvät palvelimella kansioon `poistetut/<päivä>/`, eivät katoa)
-2. kopioi `gallery.py`:n palvelimelle
-3. rakentaa gallerian palvelimella verkkosivun kansioon
+1. Copies the pictures to the server with rsync. Deleted and changed
+   pictures are moved into `deleted/<date>/` on the server, so they aren't
+   lost.
+2. Copies `gallery.py` to the server.
+3. Builds the gallery on the server into the web folder.
 
-Julkaise aina samalta koneelta, jossa pääkopiot ovat.
+Always publish from the computer that holds the master copies.
 
-### Salasanat (Apache, tehdään kerran palvelimella)
+### Passwords (Apache, done once on the server)
 
-Galleria näkyy vain salasanalla. Tee palvelimelle salasanatiedosto
-verkkosivun kansion ulkopuolelle ja `.htaccess` gallerian kansioon; ohjeet
-ovat `julkaise.sh`-tiedoston lopussa. Uusi tunnus lisätään näin
-(**ilman** `-c`-valitsinta, joka tyhjentäisi tiedoston):
+The gallery is shown only with a password. Make a password file outside the
+web folder and an `.htaccess` file in the gallery folder; the steps are at
+the end of `publish.sh`. A new login is added like this (**without** the
+`-c` option, which would empty the file):
 
-    htpasswd /polku/.htpasswd-kuvat anna
+    htpasswd /path/.htpasswd-kuvat anna
 
-Asetuksen `KAIKKI` tunnukset näkevät koko gallerian; muut tunnukset vain
-ne albumit, joiden `Katsojat:`-rivillä ne ovat.
+The logins in the `FULL_ACCESS` setting see the whole gallery; other logins
+see only the albums whose `Viewers:` line names them.
 
 ## Windows
 
-Windows-koneelta voi käyttää Linux-koneen katselinta SSH-tunnelin kautta,
-jolloin kuvia ei tarvitse kopioida kahteen paikkaan. Linux-koneella pitää
-olla SSH-palvelin (`sudo apt install openssh-server`). Muuta
-`katselin.bat`- ja `julkaise.bat`-tiedostojen alkuun oma tunnus ja
-Linux-koneen osoite ja kopioi ne Windowsin työpöydälle. Kaksoisnapsautus
-kysyy salasanan ja avaa katselimen selaimeen.
+A Windows computer can use the Linux computer's viewer through an SSH
+tunnel, so the pictures don't need to be in two places. The Linux computer
+needs an SSH server (`sudo apt install openssh-server`). Put your own login
+and the Linux computer's address at the top of `viewer.bat` and
+`publish.bat` and copy them to the Windows desktop. A double-click asks for
+the password and opens the viewer in the browser.
 
-Toinen tapa on asentaa ohjelmat Windowsin WSL:ään, mutta silloin kuvista on
-kaksi pääkopiota, jotka pitää pitää samoina (esim. Syncthingillä).
+Another way is to install the programs in Windows' WSL, but then there are
+two master copies of the pictures that must be kept the same (e.g. with
+Syncthing).
 
----
+## Finnish names
 
-## English summary
+The programs were first written in Finnish, and the Finnish names still
+work: `kansio.txt` for `folder.txt`, `.albumit/` for `.albums/` (the web
+folder is then `albumit/`), `Katsojat:` for `Viewers:` and `Kansikuva:` for
+`Cover:`. Files that use the Finnish names keep them when they are rewritten.
 
-**Kuva** is a small set of Python tools for a family photo archive:
+## License
 
-- **viewer.py** — a local web app to browse pictures and edit captions,
-  places and dates. They are written into the picture files themselves
-  (XMP/EXIF/IPTC, via ExifTool), so they travel with the pictures. Every
-  edit is logged with the old value.
-- **gallery.py** — builds a static, password-protected web gallery (plain
-  HTML, no database) that runs on ordinary shared hosting with Apache.
-- **Albums** — text files listing pictures from anywhere in the archive, in
-  their own order, with Markdown texts between pictures. Pictures aren't
-  copied (hard links on the server). An album can be shared with logins
-  that see nothing else (Apache Basic Auth, per-album `.htaccess`).
-- **julkaise.sh** — publishes with rsync, keeping deleted and changed files
-  in a dated backup folder on the server.
-
-Requirements: Linux or WSL, Python 3.9+, Pillow, ExifTool. Copy
-`asetukset.esimerkki.conf` to `asetukset.conf` and edit it. The user
-interface and messages are in Finnish.
-
-## Lisenssi / License
-
-MIT, ks. [LICENSE](LICENSE).
+MIT, see [LICENSE](LICENSE).

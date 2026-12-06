@@ -47,7 +47,7 @@ class Source:
         self.zips = []
         zips = sorted(root.glob("*.zip")) + sorted(root.glob("*.tgz"))
         if any(z.suffix == ".tgz" for z in zips):
-            sys.exit("Valitse Takeoutissa .zip-muoto (.tgz ei ole tuettu).")
+            sys.exit("Choose the .zip format in Takeout (.tgz is not supported).")
         for z in zips:
             zf = zipfile.ZipFile(z)
             self.zips.append(zf)
@@ -168,15 +168,15 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("takeout", type=Path)
     ap.add_argument("out", type=Path)
-    ap.add_argument("--all", action="store_true", help='tuo myös "Photos from YYYY" -kansiot')
+    ap.add_argument("--all", action="store_true", help='also import the "Photos from YYYY" folders')
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
     if not a.dry_run and not shutil.which("exiftool"):
-        sys.exit("exiftool puuttuu: sudo apt install libimage-exiftool-perl")
+        sys.exit("exiftool is missing: sudo apt install libimage-exiftool-perl")
 
     src = Source(a.takeout.expanduser())
     if not src.files:
-        sys.exit(f"Ei tiedostoja: {a.takeout}")
+        sys.exit(f"No files: {a.takeout}")
 
     # Group by folder: the folder holding the media (album or year folder)
     folders: dict[str, dict] = {}
@@ -209,7 +209,7 @@ def main():
         used_names.add(album_dir)
         stats["albums"] += 1
         if a.dry_run:
-            print(f"  {title}  ({len(f['media'])} tiedostoa)")
+            print(f"  {title}  ({len(f['media'])} files)")
 
         metas = {}
         for jk in f["json"]:
@@ -254,20 +254,20 @@ def main():
     if not a.dry_run and jobs:
         write_metadata(jobs)
 
-    print(f"Albumeja {stats['albums']}, tiedostoja {stats['media']}, "
-          f"joista kuvaus {stats['described']}.")
+    print(f"Albums {stats['albums']}, files {stats['media']}, "
+          f"with a description {stats['described']}.")
     if stats["skipped_dirs"]:
-        print(f"Ohitettiin {stats['skipped_dirs']} kansiota, jotka eivät ole albumeja "
-              f"(esim. 'Photos from 2019'); ota mukaan valitsimella --all.")
+        print(f"Skipped {stats['skipped_dirs']} folders that are not albums "
+              f"(e.g. 'Photos from 2019'); include them with --all.")
     if stats["converted"]:
-        print(f"{stats['converted']} BMP-kuvaa muunnettiin PNG:ksi (BMP ei voi sisältää kuvausta).")
+        print(f"{stats['converted']} BMP pictures were converted to PNG (BMP can't hold a description).")
     if stats["exists"]:
-        print(f"{stats['exists']} tiedostoa oli jo kohteessa, niitä ei kopioitu uudelleen.")
+        print(f"{stats['exists']} files were already there and were not copied again.")
     if unmatched:
-        print(f"{len(unmatched)} tiedostolle ei löytynyt .json-tietoja, esim.:")
+        print(f"No .json data found for {len(unmatched)} files, e.g.:")
         for u in unmatched[:10]:
             print("   ", u)
-    print("Valmis (kokeiluajo, mitään ei kirjoitettu)." if a.dry_run else f"Valmis: {out}")
+    print("Done (dry run, nothing was written)." if a.dry_run else f"Done: {out}")
 
 
 def write_metadata(jobs):
@@ -290,12 +290,12 @@ def write_metadata(jobs):
             af.write("\n".join(["-overwrite_original", "-m", "-E", *args, str(dest), "-execute"]) + "\n")
             n += 1
     if n:
-        print(f"Kirjoitetaan tiedot {n} tiedostoon…")
+        print(f"Writing the data into {n} files…")
         r = subprocess.run(["exiftool", "-charset", "utf8", "-charset", "filename=utf8", "-q",
                             "-@", af.name], capture_output=True, text=True)
         errs = [l for l in r.stderr.splitlines() if l.strip()]
         if errs:
-            print(f"exiftool ilmoitti {len(errs)} virhettä, esim.:")
+            print(f"exiftool reported {len(errs)} errors, e.g.:")
             for l in errs[:10]:
                 print("   ", l)
     Path(af.name).unlink()

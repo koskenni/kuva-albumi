@@ -5,12 +5,12 @@ Usage:  python3 gallery.py [SOURCE_DIR] [OUTPUT_DIR] [--title TITLE]
 
 OUTPUT_DIR gets one page per folder (OUTPUT_DIR/<folder>/index.html), web
 sized copies of the pictures (≤2000 px, sRGB, no metadata such as GPS) and
-thumbnails, plus a search page haku.html. All links are relative, so the
+thumbnails, plus a search page search.html. All links are relative, so the
 folder can be copied as such to a web server. Re-running only redoes
 pictures that changed and removes pages/pictures of deleted ones.
 
 Folder names, descriptions and cover pictures come from each folder's
-kansio.txt (see folder_info). Picture descriptions are looked up from the
+folder.txt (or kansio.txt; see folder_info). Picture descriptions are looked up from the
 .comments sidecar, XMP dc:description, EXIF ImageDescription and EXIF
 UserComment (see describe); the place from XMP/IPTC location or the
 .comments sidecar (see place_of). This module is also the metadata library used by
@@ -31,12 +31,12 @@ from pathlib import Path
 
 from PIL import Image, ImageOps
 
-SETTINGS_FILE = Path(__file__).resolve().parent / "asetukset.conf"
+SETTINGS_FILE = Path(__file__).resolve().parent / "settings.conf"
 
 
 def settings() -> dict[str, str]:
-    """NAME=value lines of asetukset.conf next to this program (the same file
-    julkaise.sh reads, so shell syntax: quotes, # comments, $HOME and ~)."""
+    """NAME=value lines of settings.conf next to this program (the same file
+    publish.sh reads, so shell syntax: quotes, # comments, $HOME and ~)."""
     import shlex
     out = {}
     try:
@@ -53,9 +53,9 @@ def settings() -> dict[str, str]:
 
 def picture_folder() -> Path:
     """The folder the gallery is made of and the viewer shows by default:
-    KUVAT/GALLERIA from asetukset.conf, else ~/Pictures/export."""
+    PICTURES/GALLERY from settings.conf, else ~/Pictures/export."""
     s = settings()
-    return (Path(s.get("KUVAT") or "~/Pictures").expanduser() / (s.get("GALLERIA") or "export")).resolve()
+    return (Path(s.get("PICTURES") or "~/Pictures").expanduser() / (s.get("GALLERY") or "export")).resolve()
 
 
 XMP_DESC_ATTR = re.compile(r'dc:description="([^"]*)"')
@@ -223,22 +223,43 @@ def has_edited_copy(p: Path) -> bool:
     return any(p.with_name(p.stem + s + p.suffix).exists() for s in EDITED_SUFFIXES)
 
 
-FOLDER_FILE = "kansio.txt"
-# kansio.txt: line 1 = the folder's name to show, further lines = description,
-# and an optional line "Kansikuva: <picture file>" choosing the cover picture.
-COVER_PREFIX = "kansikuva:"
+# folder.txt: line 1 = the folder's name to show, further lines = description,
+# and an optional line "Cover: <picture file>" choosing the cover picture.
+# The Finnish names kansio.txt and "Kansikuva:" are read too (and kept when
+# such a file is rewritten).
+FOLDER_FILES = ("folder.txt", "kansio.txt")
+COVER_PREFIXES = ("cover:", "kansikuva:")
+VIEWERS_PREFIXES = ("viewers:", "katsojat:")
+
+
+def _keyword(line: str, prefixes: tuple) -> str | None:
+    """The rest of LINE if it starts with one of PREFIXES (any case), else None."""
+    t = line.strip()
+    for p in prefixes:
+        if t.lower().startswith(p):
+            return t[len(p):].strip()
+    return None
+
+
+def folder_file(d: Path) -> Path:
+    """The folder's description file: the existing one, else folder.txt."""
+    for n in FOLDER_FILES:
+        if (d / n).is_file():
+            return d / n
+    return d / FOLDER_FILES[0]
 
 
 def folder_info(d: Path) -> tuple[str, str, str]:
-    """(display name, description, cover file name) from kansio.txt; '' for missing parts."""
+    """(display name, description, cover file name) from folder.txt; '' for missing parts."""
     try:
-        text = (d / FOLDER_FILE).read_text("utf-8", errors="replace").replace("\r", "")
+        text = folder_file(d).read_text("utf-8", errors="replace").replace("\r", "")
     except OSError:
         return "", "", ""
     lines, cover = [], ""
     for l in text.rstrip().split("\n"):
-        if l.strip().lower().startswith(COVER_PREFIX):
-            cover = l.strip()[len(COVER_PREFIX):].strip()
+        c = _keyword(l, COVER_PREFIXES)
+        if c is not None:
+            cover = c
         else:
             lines.append(l)
     if not lines:
@@ -247,17 +268,18 @@ def folder_info(d: Path) -> tuple[str, str, str]:
 
 
 def write_folder_info(d: Path, title: str, about: str, cover: str) -> None:
-    """Write kansio.txt; remove it when everything is empty."""
-    f = d / FOLDER_FILE
+    """Write folder.txt (or the existing kansio.txt); remove it when everything is empty."""
+    f = folder_file(d)
+    word = "Kansikuva" if f.name == "kansio.txt" else "Cover"
     if title or about or cover:
         f.write_text(title + "\n" + (about + "\n" if about else "")
-                     + (f"Kansikuva: {cover}\n" if cover else ""), "utf-8")
+                     + (f"{word}: {cover}\n" if cover else ""), "utf-8")
     elif f.exists():
         f.unlink()
 
 
 def chosen_cover(d: Path) -> Path | None:
-    """The cover picture named in d/kansio.txt, if it exists inside d."""
+    """The cover picture named in d/folder.txt, if it exists inside d."""
     name = folder_info(d)[2]
     if not name:
         return None
@@ -268,34 +290,49 @@ def chosen_cover(d: Path) -> Path | None:
 # ---------------------------------------------------------------------------
 # Albums
 # ---------------------------------------------------------------------------
-# An album is a text file SRC/.albumit/<name>.txt (SRC = the picture folder,
+# An album is a text file SRC/.albums/<name>.txt (SRC = the picture folder,
 # see picture_folder). The pictures stay where they are; the album only
 # lists them:
 #
-#   Mökkikesät 1979–1985            line 1: the album's title
-#   Katsojat: anna, pekka           optional: logins that may see this album
+#   Summers at the cottage          line 1: the album's title
+#   Viewers: anna, pekka            optional: logins that may see this album
 #                                   (and nothing else); the full-access
 #                                   logins always may
-#   Kansikuva: 1979c/1979c-001.jpg  optional: cover picture
+#   Cover: 1979c/1979c-001.jpg      optional: cover picture
 #
-#   # Kesä 1979                     texts between the pictures, in a little
-#   Muistoja **Lintukodosta**.      Markdown: '# ' / '## ' headings, blank
+#   # Summer 1979                   texts between the pictures, in a little
+#   Memories of **the lake**.       Markdown: '# ' / '## ' headings, blank
 #                                   line between paragraphs, **bold**, *italic*
 #   1979c/1979c-001.jpg             one picture per line, relative to SRC
 #
 # The album shows its pictures and texts in the file's order.
-# The album's web address is kuvat/albumit/<name>/, <name> made from the file
-# name (lower case, a–z, 0–9 and '-').
+# The album's web address is <gallery>/albums/<name>/, <name> made from the
+# file name (lower case, a–z, 0–9 and '-').
+# The Finnish names .albumit, "Katsojat:" and "Kansikuva:" work too; with
+# .albumit the web folder is albumit/ (so addresses already shared stay).
 
-ALBUM_DIR = ".albumit"
-ALBUM_WEB = "albumit"
-VIEWERS_PREFIX = "katsojat:"
+ALBUM_DIRS = (".albums", ".albumit")
+
+
+def album_dir(base: Path) -> Path:
+    """BASE/.albums, or the existing .albumit."""
+    for n in ALBUM_DIRS:
+        if (base / n).is_dir():
+            return base / n
+    return base / ALBUM_DIRS[0]
+
+
+def album_web(base: Path) -> str:
+    """The albums' folder name in the web gallery: albums (or albumit)."""
+    return album_dir(base).name.lstrip(".")
+
+
 LOGIN_OK = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
 def album_slug(name: str) -> str:
     s = name.lower().translate(str.maketrans({"å": "a", "ä": "a", "ö": "o", "ü": "u", "é": "e"}))
-    return re.sub(r"[^a-z0-9]+", "-", s).strip("-") or "albumi"
+    return re.sub(r"[^a-z0-9]+", "-", s).strip("-") or "album"
 
 
 def _is_pic_line(l: str) -> bool:
@@ -318,11 +355,11 @@ def read_album(f: Path) -> dict:
 
     for l in f.read_text("utf-8", errors="replace").replace("\r", "").split("\n"):
         t = l.strip()
-        low = t.lower()
-        if low.startswith(VIEWERS_PREFIX):
-            viewers += [v for v in re.split(r"[,\s]+", t[len(VIEWERS_PREFIX):]) if v]
-        elif low.startswith(COVER_PREFIX):
-            cover = t[len(COVER_PREFIX):].strip()
+        vw, cv = _keyword(t, VIEWERS_PREFIXES), _keyword(t, COVER_PREFIXES)
+        if vw is not None:
+            viewers += [v for v in re.split(r"[,\s]+", vw) if v]
+        elif cv is not None:
+            cover = cv
         elif not title:
             if t:
                 title = re.sub(r"^#+\s*", "", t)
@@ -341,11 +378,12 @@ def read_album(f: Path) -> dict:
 
 def write_album(f: Path, a: dict, items: list) -> None:
     """Write album A (title, viewers, cover) with content ITEMS to file F."""
+    fi = f.parent.name == ".albumit"  # keep the Finnish keywords in Finnish albums
     lines = [a["title"]]
     if a.get("viewers"):
-        lines.append("Katsojat: " + ", ".join(a["viewers"]))
+        lines.append(("Katsojat: " if fi else "Viewers: ") + ", ".join(a["viewers"]))
     if a.get("cover"):
-        lines.append("Kansikuva: " + a["cover"])
+        lines.append(("Kansikuva: " if fi else "Cover: ") + a["cover"])
     lines.append("")
     for it in items:
         if "pic" in it:
@@ -359,7 +397,7 @@ def write_album(f: Path, a: dict, items: list) -> None:
 
 
 def album_files(base: Path) -> list[Path]:
-    d = base / ALBUM_DIR
+    d = album_dir(base)
     return sorted(d.glob("*.txt"), key=lambda x: natkey(x.stem)) if d.is_dir() else []
 
 
@@ -380,8 +418,8 @@ def new_album(base: Path, title: str) -> Path:
     """Create an empty album file for TITLE; return its path."""
     title = " ".join(title.split())
     if not title:
-        raise ValueError("Anna albumille nimi")
-    d = base / ALBUM_DIR
+        raise ValueError("Give the album a name")
+    d = album_dir(base)
     d.mkdir(exist_ok=True)
     slug, n = album_slug(title), 1
     while (d / f"{slug}.txt").exists() or any(album_slug(x.stem) == slug for x in d.glob("*.txt")):
@@ -425,7 +463,7 @@ def _htaccess_conf(f: Path) -> dict:
 
 
 def _htaccess(conf: dict, users: list[str]) -> str:
-    return (f'AuthType Basic\nAuthName "{conf.get("AuthName") or "Kuva-albumit"}"\n'
+    return (f'AuthType Basic\nAuthName "{conf.get("AuthName") or "Photo albums"}"\n'
             f'AuthUserFile {conf["AuthUserFile"]}\nRequire user {" ".join(users)}\n')
 
 
@@ -523,7 +561,7 @@ def _url(*parts: str) -> str:
 
 
 PAGE = r"""<!doctype html>
-<html lang="fi"><head><meta charset="utf-8">
+<html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="robots" content="noindex,nofollow">
 <title>__TITLE__</title>
@@ -575,15 +613,15 @@ main{padding:16px 20px 24px;display:grid;gap:18px;grid-template-columns:repeat(a
 #lb .fs:hover{opacity:1}
 </style></head><body>
 <header><nav id="crumbs"></nav>
-<input id="q" type="search" placeholder="Hae kuvateksteistä…">
-<label><input id="only" type="checkbox"> vain kuvatekstilliset</label>
+<input id="q" type="search" placeholder="Search captions…">
+<label><input id="only" type="checkbox"> only with captions</label>
 <a class="all" id="albumlink" href="#" hidden></a>
-<a class="all" id="alllink" href="#">Hae kaikista kansioista →</a></header>
+<a class="all" id="alllink" href="#">Search all folders →</a></header>
 <div id="intro"></div><div id="msg"></div><main id="grid"></main>
 <div id="lb"><img alt=""><div class="cap"></div>
-<button class="prev" aria-label="Edellinen">‹</button><button class="next" aria-label="Seuraava">›</button>
-<button class="fs" aria-label="Koko näyttö" title="Koko näyttö (F)">⛶</button>
-<button class="close" aria-label="Sulje">✕</button></div>
+<button class="prev" aria-label="Previous">‹</button><button class="next" aria-label="Next">›</button>
+<button class="fs" aria-label="Full screen" title="Full screen (F)">⛶</button>
+<button class="close" aria-label="Close">✕</button></div>
 <script>
 const D=__DATA__;
 const $=s=>document.querySelector(s), grid=$('#grid'), lb=$('#lb'), cap=lb.querySelector('.cap');
@@ -607,19 +645,19 @@ document.title=D.crumbs.at(-1).label;
 $('#alllink').href=D.search;
 if(D.isSearch){$('#alllink').hidden=true; $('#only').parentNode.hidden=true;}
 if(!D.search) $('#alllink').hidden=true;
-if(D.albums){const a=$('#albumlink'); a.href=D.albums.href; a.textContent=`Albumit (${D.albums.n}) →`; a.hidden=false;}
+if(D.albums){const a=$('#albumlink'); a.href=D.albums.href; a.textContent=`Albums (${D.albums.n}) →`; a.hidden=false;}
 $('#intro').innerHTML=(D.title?`<h1>${esc(D.title)}</h1>`:'')+(D.about?`<p>${esc(D.about)}</p>`:'');
 
 function dirInfo(x){const a=[];
-  if(x.pics) a.push(`${x.pics} ${x.pics==1?'kuva':'kuvaa'}`);
-  if(x.subs) a.push(`${x.subs} ${x.subs==1?'kansio':'kansiota'}`);
+  if(x.pics) a.push(`${x.pics} ${x.pics==1?'picture':'pictures'}`);
+  if(x.subs) a.push(`${x.subs} ${x.subs==1?'folder':'folders'}`);
   return a.join(' · ');}
 const card=(p,i)=>`<div class="card" data-i="${i}"><img loading="lazy" src="${esc(p.t)}" alt="${esc(p.desc)}">
       <div class="cap"><div class="d">${esc(p.desc)}</div><div class="m">${[when(p),plc(p),p.folder?'📁 '+p.folder:(plc(p)?'':p.name)].filter(Boolean).map(esc).join(' · ')}</div></div></div>`;
 function render(){
   const q=$('#q').value.trim().toLowerCase(), only=$('#only').checked;
   if(D.isSearch && !q){grid.innerHTML=''; shown=[];
-    $('#msg').textContent=`Kirjoita hakusana. Haku käy läpi ${D.images.length} kuvan tekstit ja paikat.`; return;}
+    $('#msg').textContent=`Type a word to search. The search covers the captions and places of ${D.images.length} pictures.`; return;}
   shown=D.images.filter(p=>(!q||[p.desc,p.place,p.name,p.folder].join(' ').toLowerCase().includes(q))&&(!only||p.desc));
   const dirs=q?D.dirs.filter(x=>(x.name+' '+x.title).toLowerCase().includes(q)):D.dirs;
   grid.innerHTML=dirs.map(x=>`<a class="card dir" href="${esc(x.href)}"><img loading="lazy" src="${esc(x.cover)}" alt="">
@@ -628,7 +666,7 @@ function render(){
      ? D.items.map(it=>it.text!=null?`<div class="txt">${md(it.text)}</div>`:card(D.images[it.img],it.img)).join('')
      : shown.map(card).join(''));
   const n=D.images.length, d=D.images.filter(x=>x.desc).length;
-  $('#msg').textContent=D.isSearch?`${shown.length} osumaa`:(q?`${shown.length} kuvaa löytyi`:(n?`${n} kuvaa, ${d} kuvatekstillä`:''));
+  $('#msg').textContent=D.isSearch?`${shown.length} found`:(q?`${shown.length} pictures found`:(n?`${n} pictures, ${d} with a caption`:''));
 }
 function show(i){cur=(i+shown.length)%shown.length; const p=shown[cur];
   lb.querySelector('img').src=p.k;
@@ -666,35 +704,36 @@ def page(title: str, data: dict) -> str:
 def build(src: Path, out: Path, site_title: str = "", full_access: list[str] | None = None) -> None:
     """FULL_ACCESS: logins that may see everything. When given, the output
     folder's .htaccess is rewritten to allow only them, and each album with
-    'Katsojat:' gets its own .htaccess allowing them and the album's logins."""
+    'Viewers:' gets its own .htaccess allowing them and the album's logins."""
+    ALBUM_WEB = album_web(src)
     if (src / ALBUM_WEB).is_dir():
-        sys.exit(f"Kansion nimi {ALBUM_WEB} on varattu albumeille: {src / ALBUM_WEB}")
+        sys.exit(f"The folder name {ALBUM_WEB} is reserved for albums: {src / ALBUM_WEB}")
     # Hidden files such as .htaccess (password protection) may be there already.
     if (out.exists() and any(not p.name.startswith(".") for p in out.iterdir())
             and not (out / MARKER).exists()):
-        sys.exit(f"{out} ei ole tyhjä eikä aiemmin tehty galleria; valitse toinen kansio.")
+        sys.exit(f"{out} is not empty and not a gallery made earlier; choose another folder.")
     out.mkdir(parents=True, exist_ok=True)
-    (out / MARKER).write_text("Tämän kansion tekee gallery.py; sen tiedostot voidaan korvata.\n")
+    (out / MARKER).write_text("This folder is made by gallery.py; its files may be replaced.\n")
     if not (out / "robots.txt").exists():
         (out / "robots.txt").write_text("User-agent: *\nDisallow: /\n")
 
     tree = scan(src)
     if not tree:
-        sys.exit(f"Ei kuvia: {src}")
+        sys.exit(f"No pictures: {src}")
     jobs, where = [], {}
     for d, (_, pics) in tree.items():
         o = out / d.relative_to(src)
         for p in pics:
             jobs.append((p, o / BIG / web_name(p), o / SMALL / web_name(p)))
             where[p] = len(jobs) - 1
-    print(f"{len(jobs)} kuvaa, {len(tree)} kansiota: {src}", flush=True)
+    print(f"{len(jobs)} pictures, {len(tree)} folders: {src}", flush=True)
     with ProcessPoolExecutor() as ex:
         results = list(ex.map(render, jobs, chunksize=4))
     for *_, err in results:
         if err:
-            print("  virhe:", err)
+            print("  error:", err)
 
-    root_title = site_title or folder_info(src)[0] or "Kuva-albumit"
+    root_title = site_title or folder_info(src)[0] or "Photo albums"
 
     def label(d: Path) -> str:
         return folder_info(d)[0] or (root_title if d == src else d.name)
@@ -708,12 +747,12 @@ def build(src: Path, out: Path, site_title: str = "", full_access: list[str] | N
         try:
             a = read_album(f)
         except OSError as e:
-            print(f"  virhe albumissa {f.name}: {e}")
+            print(f"  error in album {f.name}: {e}")
             continue
         a["slug"] = album_slug(f.stem)
         a["file"] = f.name
         if any(a["slug"] == b["slug"] for b in albums):
-            print(f"  albumi {f.name} ohitetaan: sama verkko-osoite kuin toisella albumilla")
+            print(f"  album {f.name} skipped: same web address as another album")
             continue
         albums.append(a)
 
@@ -757,7 +796,7 @@ def build(src: Path, out: Path, site_title: str = "", full_access: list[str] | N
         imgs.sort(key=lambda r: (not r["taken"], r["taken"], natkey(r["name"])))
         title, about, _ = folder_info(d)
         data = {"crumbs": crumbs, "title": title if d != src else "", "about": about,
-                "dirs": dirs, "images": imgs, "search": up + "haku.html"}
+                "dirs": dirs, "images": imgs, "search": up + "search.html"}
         if d == src and albums:
             data["albums"] = {"href": _url(ALBUM_WEB, "index.html"), "n": len(albums)}
         f = out / rel / "index.html"
@@ -766,35 +805,35 @@ def build(src: Path, out: Path, site_title: str = "", full_access: list[str] | N
         produced.add(f)
 
     everything.sort(key=lambda r: (not r["taken"], r["taken"]))
-    (out / "haku.html").write_text(page("Haku", {
-        "crumbs": [{"label": root_title, "href": "index.html"}, {"label": "Haku", "href": ""}],
+    (out / "search.html").write_text(page("Search", {
+        "crumbs": [{"label": root_title, "href": "index.html"}, {"label": "Search", "href": ""}],
         "title": "", "about": "", "dirs": [], "images": everything, "search": "", "isSearch": True}), "utf-8")
-    produced.add(out / "haku.html")
+    produced.add(out / "search.html")
 
     # --- albums: pages with their own (hard-linked) copies of the pictures
     top_conf = _htaccess_conf(out / ".htaccess")
     known = set()
     if full_access is not None:
         if not top_conf.get("AuthUserFile"):
-            sys.exit(f"{out / '.htaccess'}: salasanasuojaus (AuthUserFile) puuttuu; käyttöoikeuksia ei voi asettaa.")
+            sys.exit(f"{out / '.htaccess'}: no password protection (AuthUserFile); access can't be set.")
         try:
             known = {l.split(":", 1)[0] for l in Path(top_conf["AuthUserFile"]).read_text().split("\n") if ":" in l}
         except OSError as e:
-            sys.exit(f"Salasanatiedostoa ei voi lukea: {e}")
+            sys.exit(f"Can't read the password file: {e}")
         full = [u for u in full_access if LOGIN_OK.match(u)]
         if not any(u in known for u in full):
-            sys.exit(f"Yhtäkään täyden pääsyn tunnusta ({', '.join(full_access)}) ei ole salasanatiedostossa; "
-                     "mitään ei muutettu, jotta kukaan ei lukittuisi ulos.")
+            sys.exit(f"None of the full-access logins ({', '.join(full_access)}) is in the password file; "
+                     "nothing was changed, so that nobody gets locked out.")
         for u in full:
             if u not in known:
-                print(f"  huom: tunnusta {u} ei ole salasanatiedostossa")
+                print(f"  note: login {u} is not in the password file")
         _write_if_changed(out / ".htaccess", _htaccess(top_conf, full))
     elif any(a["viewers"] for a in albums):
         if "valid-user" in top_conf.get("Require", ""):
-            print("  VAROITUS: .htaccess sallii kaikki salasanalliset (valid-user); albumien katsojat näkisivät\n"
-                  "  koko gallerian. Aja gallery.py valitsimella --full-access (julkaise.sh tekee sen).")
+            print("  WARNING: .htaccess allows every login (valid-user); album viewers would see\n"
+                  "  the whole gallery. Run gallery.py with --full-access (publish.sh does).")
         else:
-            print("  huom: albumien katsojia ei asetettu (ei --full-access); jaetut albumit näkyvät vain täyden pääsyn tunnuksille")
+            print("  note: album viewers not set (no --full-access); shared albums show only to full-access logins")
 
     aw = out / ALBUM_WEB
     cards, missing = [], 0
@@ -811,7 +850,7 @@ def build(src: Path, out: Path, site_title: str = "", full_access: list[str] | N
             p = (src / relp)
             if p not in where:
                 missing += 1
-                print(f"  albumissa {a['file']}: kuvaa ei löydy: {relp}")
+                print(f"  album {a['file']}: picture not found: {relp}")
                 continue
             _, big, small = jobs[where[p]]
             desc, taken, place, err = results[where[p]]
@@ -838,64 +877,65 @@ def build(src: Path, out: Path, site_title: str = "", full_access: list[str] | N
             crumbs = [{"label": a["title"], "href": ""}]   # its viewers may not open anything else
         else:
             crumbs = [{"label": root_title, "href": "../../index.html"},
-                      {"label": "Albumit", "href": "../index.html"}, {"label": a["title"], "href": ""}]
+                      {"label": "Albums", "href": "../index.html"}, {"label": a["title"], "href": ""}]
         ad.mkdir(parents=True, exist_ok=True)
         f = ad / "index.html"
         f.write_text(page(a["title"], {"crumbs": crumbs, "title": a["title"], "about": "", "dirs": [],
                                        "images": imgs, "items": items,
-                                       "search": "" if shared else "../../haku.html"}), "utf-8")
+                                       "search": "" if shared else "../../search.html"}), "utf-8")
         produced.add(f)
         if shared:
             viewers = [v for v in a["viewers"] if LOGIN_OK.match(v)]
             for v in a["viewers"]:
                 if not LOGIN_OK.match(v):
-                    print(f"  albumissa {a['file']}: kelvoton tunnus ohitetaan: {v!r}")
+                    print(f"  album {a['file']}: invalid login skipped: {v!r}")
                 elif v not in known:
-                    print(f"  albumissa {a['file']}: tunnukselle {v} ei ole vielä salasanaa "
+                    print(f"  album {a['file']}: login {v} has no password yet "
                           f"(htpasswd {top_conf['AuthUserFile']} {v})")
             users = list(dict.fromkeys(full + viewers))
             _write_if_changed(ad / ".htaccess", _htaccess(top_conf, users))
             produced.add(ad / ".htaccess")
         n = len(imgs)
-        info = f"{n} {'kuva' if n == 1 else 'kuvaa'}" + (f" · 👥 {', '.join(a['viewers'])}" if a["viewers"] else "")
+        info = f"{n} {'picture' if n == 1 else 'pictures'}" + (f" · 👥 {', '.join(a['viewers'])}" if a["viewers"] else "")
         cards.append({"name": a["slug"], "title": a["title"], "href": _url(a["slug"], "index.html"),
                       "cover": _url(a["slug"], SMALL, cover_file) if cover_file else "", "info": info,
                       "pics": n, "subs": 0})
     if albums:
         aw.mkdir(parents=True, exist_ok=True)
         f = aw / "index.html"
-        f.write_text(page("Albumit", {
-            "crumbs": [{"label": root_title, "href": "../index.html"}, {"label": "Albumit", "href": ""}],
-            "title": "", "about": "", "dirs": cards, "images": [], "search": "../haku.html"}), "utf-8")
+        f.write_text(page("Albums", {
+            "crumbs": [{"label": root_title, "href": "../index.html"}, {"label": "Albums", "href": ""}],
+            "title": "", "about": "", "dirs": cards, "images": [], "search": "../search.html"}), "utf-8")
         produced.add(f)
-        print(f"{len(albums)} albumia" + (f", {missing} puuttuvaa kuvaa" if missing else "") + ".")
+        print(f"{len(albums)} album{'' if len(albums) == 1 else 's'}" + (f", {missing} missing pictures" if missing else "") + ".")
 
     # Remove pages and pictures of folders/pictures that no longer exist.
     removed = 0
     for f in sorted(out.rglob("*"), reverse=True):
         if f.is_file() and f not in produced and (
                 f.name == "index.html" or f.parent.name in (BIG, SMALL) or f.name.endswith(".tmp")
+                or f == out / "haku.html"  # the search page's old name
                 or (f.name == ".htaccess" and aw in f.parents)):  # access of a removed/unshared album
             f.unlink()
             removed += 1
         elif f.is_dir() and not any(f.iterdir()):
             f.rmdir()
     n = sum(1 for r in results if r[0])
-    print(f"{n}/{len(jobs)} kuvalla on kuvateksti." + (f" Poistettiin {removed} vanhentunutta tiedostoa." if removed else "")
-          + f"\nValmis: {out / 'index.html'}")
+    print(f"{n}/{len(jobs)} pictures have a caption." + (f" Removed {removed} outdated files." if removed else "")
+          + f"\nDone: {out / 'index.html'}")
 
 
 def main():
     import argparse
-    ap = argparse.ArgumentParser(description="Tee kuvakansiosta verkkoon siirrettävä kuvagalleria.")
+    ap = argparse.ArgumentParser(description="Make a web gallery of a picture folder.")
     ap.add_argument("src", nargs="?", default=str(picture_folder()),
-                    help="kuvakansio (oletus asetukset.conf-tiedostosta, muuten ~/Pictures/export)")
+                    help="picture folder (default from settings.conf, else ~/Pictures/export)")
     ap.add_argument("out", nargs="?", default=str(Path(__file__).parent / "gallery"),
-                    help="tulos (oletus ~/ai/kuva/gallery); kopioi tämä kansio verkkopalvelimelle")
-    ap.add_argument("--title", default="", help="etusivun otsikko (oletus: kansio.txt tai 'Kuva-albumit')")
-    ap.add_argument("--full-access", default=None, metavar="TUNNUKSET",
-                    help="pilkuin erotetut tunnukset, jotka näkevät kaiken; kirjoittaa .htaccess-tiedostot "
-                         "(galleriaan ja jaettuihin albumeihin)")
+                    help="output folder (default: gallery next to this program); copy it to a web server")
+    ap.add_argument("--title", default="", help="front page title (default: folder.txt or 'Photo albums')")
+    ap.add_argument("--full-access", default=None, metavar="LOGINS",
+                    help="comma-separated logins that see everything; writes the .htaccess files "
+                         "(of the gallery and of shared albums)")
     a = ap.parse_args()
     full = None if a.full_access is None else [u for u in re.split(r"[,\s]+", a.full_access) if u]
     build(Path(a.src).expanduser().resolve(), Path(a.out).expanduser().resolve(), a.title, full)

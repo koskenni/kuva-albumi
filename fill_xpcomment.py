@@ -55,13 +55,13 @@ def main():
         sys.exit(__doc__)
     todo, skipped_none, same = [], 0, 0
     files = list(pictures(dirs))
-    print(f"{len(files)} kuvaa, luetaan kuvatekstit…", flush=True)
+    print(f"{len(files)} pictures, reading the captions…", flush=True)
     for p in files:
         try:
             with Image.open(p) as im:
                 desc, _ = describe(p, im)
         except Exception as e:
-            print(f"  ohitetaan {p}: {e}")
+            print(f"  skipping {p}: {e}")
             continue
         text = "\n".join(l for l in desc.split("\n") if not l.startswith(PLACE)).strip()
         if text:
@@ -76,8 +76,8 @@ def main():
             same += 1
         else:
             work.append((p, text, o))
-    print(f"Kirjoitetaan {len(work)} kuvaan; kuvatekstittömiä {skipped_none}, "
-          f"jo valmiina {same}.", flush=True)
+    print(f"Writing into {len(work)} pictures; without a caption {skipped_none}, "
+          f"already done {same}.", flush=True)
     if dry or not work:
         for p, text, _ in work[:10]:
             print(f"  {p}: {text[:70]!r}")
@@ -102,10 +102,10 @@ def main():
             good = after.get(str(p), "").replace("\r\n", "\n") == text
             ok += good
             if not good:
-                print(f"  EI ONNISTUNUT: {p}")
+                print(f"  FAILED: {p}")
             log.write(json.dumps({"time": now, "file": str(p), "old": o, "new": text, "ok": good},
                                  ensure_ascii=False) + "\n")
-    print(f"Valmis: {ok}/{len(work)} kuvaan kirjoitettu XPComment. Loki: {LOG}")
+    print(f"Done: XPComment written into {ok}/{len(work)} pictures. Log: {LOG}")
 
 
 if __name__ == "__main__":
