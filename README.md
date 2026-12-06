@@ -38,7 +38,7 @@ can be in any language.
 You need Linux (or WSL on Windows), Python 3.9+, Pillow and ExifTool:
 
     sudo apt install python3-pil libimage-exiftool-perl
-    git clone https://github.com/koskenni/kuva.git ~/ai/kuva
+    git clone https://github.com/koskenni/kuva-albumi.git ~/ai/kuva
     cd ~/ai/kuva
     cp settings.example.conf settings.conf
 
