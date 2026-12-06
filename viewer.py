@@ -3,6 +3,8 @@
 
 Usage:  python3 viewer.py [DIR] [--port N] [--no-browser] [--edit]
 
+DIR defaults to the picture folder of asetukset.conf (else ~/Pictures/export).
+
 Starts a small web server on this computer (127.0.0.1 only) and opens the
 browser. Descriptions are read from the files every time a folder is opened,
 so edits to captions show up on reload. Subfolders can be browsed too.
@@ -32,7 +34,7 @@ from urllib.parse import parse_qs, urlparse
 
 from PIL import Image, ImageOps
 
-from gallery import (ALBUM_DIR, album_files, album_set, write_album, chosen_cover, describe, has_edited_copy, folder_info,
+from gallery import (ALBUM_DIR, picture_folder, album_files, album_set, write_album, chosen_cover, describe, has_edited_copy, folder_info,
                      natkey, new_album, place_of, read_album, write_folder_info)  # same caption lookup as the static gallery
 
 IMG_EXT = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".webp"}
@@ -110,11 +112,11 @@ def cover(d: Path, depth: int = 4) -> Path | None:
 
 def album_base() -> Path:
     """The folder whose .albumit holds the albums: the nearest one at or above
-    ROOT; else ~/Pictures/export when ROOT is inside it; else ROOT."""
+    ROOT; else the picture folder (asetukset.conf) when ROOT is inside it; else ROOT."""
     for d in (ROOT, *ROOT.parents):
         if (d / ALBUM_DIR).is_dir():
             return d
-    exp = (Path.home() / "Pictures" / "export").resolve()
+    exp = picture_folder()
     return exp if ROOT == exp or exp in ROOT.parents else ROOT
 
 
@@ -1017,7 +1019,8 @@ load();
 def main():
     global ROOT, READ_ONLY
     ap = argparse.ArgumentParser(description="Näytä ja muokkaa kansion kuvien kuvatekstejä.")
-    ap.add_argument("dir", nargs="?", default=".", help="kuvakansio (oletus: nykyinen)")
+    ap.add_argument("dir", nargs="?", default=str(picture_folder()),
+                    help="kuvakansio (oletus asetukset.conf-tiedostosta, muuten ~/Pictures/export)")
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--no-browser", action="store_true")
     ap.add_argument("--edit", action="store_true",

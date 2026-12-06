@@ -114,3 +114,6 @@ venv.bak/
 
 # mypy
 .mypy_cache/
+
+# Own settings (model: asetukset.esimerkki.conf)
+asetukset.conf

@@ -31,6 +31,33 @@ from pathlib import Path
 
 from PIL import Image, ImageOps
 
+SETTINGS_FILE = Path(__file__).resolve().parent / "asetukset.conf"
+
+
+def settings() -> dict[str, str]:
+    """NAME=value lines of asetukset.conf next to this program (the same file
+    julkaise.sh reads, so shell syntax: quotes, # comments, $HOME and ~)."""
+    import shlex
+    out = {}
+    try:
+        lines = SETTINGS_FILE.read_text("utf-8").splitlines()
+    except OSError:
+        return out
+    for line in lines:
+        for word in shlex.split(line, comments=True):
+            name, eq, value = word.partition("=")
+            if eq and name.isidentifier():
+                out[name] = os.path.expanduser(os.path.expandvars(value))
+    return out
+
+
+def picture_folder() -> Path:
+    """The folder the gallery is made of and the viewer shows by default:
+    KUVAT/GALLERIA from asetukset.conf, else ~/Pictures/export."""
+    s = settings()
+    return (Path(s.get("KUVAT") or "~/Pictures").expanduser() / (s.get("GALLERIA") or "export")).resolve()
+
+
 XMP_DESC_ATTR = re.compile(r'dc:description="([^"]*)"')
 XMP_DESC_ELEM = re.compile(r"<dc:description>.*?<rdf:li[^>]*>(.*?)</rdf:li>", re.S)
 XMP_LOCATION = re.compile(r'Iptc4xmpCore:Location(?:="([^"]*)"|>([^<]*)<)')
@@ -242,7 +269,7 @@ def chosen_cover(d: Path) -> Path | None:
 # Albums
 # ---------------------------------------------------------------------------
 # An album is a text file SRC/.albumit/<name>.txt (SRC = the picture folder,
-# e.g. ~/Pictures/export). The pictures stay where they are; the album only
+# see picture_folder). The pictures stay where they are; the album only
 # lists them:
 #
 #   Mökkikesät 1979–1985            line 1: the album's title
@@ -861,7 +888,8 @@ def build(src: Path, out: Path, site_title: str = "", full_access: list[str] | N
 def main():
     import argparse
     ap = argparse.ArgumentParser(description="Tee kuvakansiosta verkkoon siirrettävä kuvagalleria.")
-    ap.add_argument("src", nargs="?", default="~/Pictures/export", help="kuvakansio (oletus ~/Pictures/export)")
+    ap.add_argument("src", nargs="?", default=str(picture_folder()),
+                    help="kuvakansio (oletus asetukset.conf-tiedostosta, muuten ~/Pictures/export)")
     ap.add_argument("out", nargs="?", default=str(Path(__file__).parent / "gallery"),
                     help="tulos (oletus ~/ai/kuva/gallery); kopioi tämä kansio verkkopalvelimelle")
     ap.add_argument("--title", default="", help="etusivun otsikko (oletus: kansio.txt tai 'Kuva-albumit')")
