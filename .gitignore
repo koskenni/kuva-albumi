@@ -117,3 +117,6 @@ venv.bak/
 
 # Own settings (model: settings.example.conf)
 settings.conf
+
+# Locally built gallery (python3 gallery.py), not part of the program
+gallery/
