@@ -246,15 +246,17 @@ def chosen_cover(d: Path) -> Path | None:
 # lists them:
 #
 #   Mökkikesät 1979–1985            line 1: the album's title
-#   Kesät Lintukodossa.             other text lines: description
 #   Katsojat: anna, pekka           optional: logins that may see this album
 #                                   (and nothing else); the full-access
 #                                   logins always may
 #   Kansikuva: 1979c/1979c-001.jpg  optional: cover picture
-#   1979c/1979c-001.jpg             one picture per line, relative to SRC;
-#                                   the album shows them in this order
-#   # ...                           comment
 #
+#   # Kesä 1979                     texts between the pictures, in a little
+#   Muistoja **Lintukodosta**.      Markdown: '# ' / '## ' headings, blank
+#                                   line between paragraphs, **bold**, *italic*
+#   1979c/1979c-001.jpg             one picture per line, relative to SRC
+#
+# The album shows its pictures and texts in the file's order.
 # The album's web address is kuvat/albumit/<name>/, <name> made from the file
 # name (lower case, a–z, 0–9 and '-').
 
@@ -274,29 +276,59 @@ def _is_pic_line(l: str) -> bool:
 
 
 def read_album(f: Path) -> dict:
-    """{title, about, viewers, cover, pics} from an album file; pics are
-    paths relative to the picture folder, in the file's order."""
-    title, about, viewers, cover, pics = "", [], [], "", []
+    """{title, viewers, cover, items, pics, about} from an album file.
+    items is the album's content in order: {"pic": path relative to the
+    picture folder} or {"text": Markdown text}; pics lists just the
+    pictures; about is a text before the first picture, if any."""
+    title, viewers, cover, items, text = "", [], "", [], []
+
+    def end_text():
+        while text and not text[-1].strip():
+            text.pop()
+        if text:
+            items.append({"text": "\n".join(text)})
+        text.clear()
+
     for l in f.read_text("utf-8", errors="replace").replace("\r", "").split("\n"):
         t = l.strip()
         low = t.lower()
-        if not t or t.startswith("#"):
-            if title and about and not t.startswith("#"):
-                about.append("")
-            continue
         if low.startswith(VIEWERS_PREFIX):
             viewers += [v for v in re.split(r"[,\s]+", t[len(VIEWERS_PREFIX):]) if v]
         elif low.startswith(COVER_PREFIX):
             cover = t[len(COVER_PREFIX):].strip()
-        elif _is_pic_line(t):
-            if t not in pics:
-                pics.append(t)
         elif not title:
-            title = t
+            if t:
+                title = re.sub(r"^#+\s*", "", t)
+        elif t and _is_pic_line(t) and (" " not in t or (f.parent.parent / t).is_file()):
+            end_text()
+            if not any(i.get("pic") == t for i in items):
+                items.append({"pic": t})
+        elif t or text:
+            text.append(l.rstrip())
+    end_text()
+    pics = [i["pic"] for i in items if "pic" in i]
+    about = items[0]["text"] if items and "text" in items[0] else ""
+    return {"title": title or f.stem, "viewers": viewers, "cover": cover, "items": items,
+            "pics": pics, "about": about}
+
+
+def write_album(f: Path, a: dict, items: list) -> None:
+    """Write album A (title, viewers, cover) with content ITEMS to file F."""
+    lines = [a["title"]]
+    if a.get("viewers"):
+        lines.append("Katsojat: " + ", ".join(a["viewers"]))
+    if a.get("cover"):
+        lines.append("Kansikuva: " + a["cover"])
+    lines.append("")
+    for it in items:
+        if "pic" in it:
+            lines.append(it["pic"])
         else:
-            about.append(t)
-    return {"title": title or f.stem, "about": "\n".join(about).strip(), "viewers": viewers,
-            "cover": cover, "pics": pics}
+            t = "\n".join(l.rstrip() for l in str(it["text"]).replace("\r", "").strip("\n").split("\n")).strip()
+            if t:
+                lines += ["", t, ""]
+    out = re.sub(r"\n{3,}", "\n\n", "\n".join(lines).strip("\n") + "\n")
+    f.write_text(out, "utf-8")
 
 
 def album_files(base: Path) -> list[Path]:
@@ -315,25 +347,6 @@ def album_set(f: Path, rel: str, add: bool) -> None:
     else:
         return
     f.write_text("\n".join(lines) + "\n", "utf-8")
-
-
-def album_reorder(f: Path, pics: list[str]) -> None:
-    """Rewrite album file F's picture lines as PICS (new order; pictures left
-    out are removed). Title, description, Katsojat/Kansikuva lines and
-    comments stay as they are; the pictures go where the first one was."""
-    out, placed = [], False
-    for l in f.read_text("utf-8", errors="replace").replace("\r", "").rstrip("\n").split("\n"):
-        t = l.strip()
-        if (t and not t.startswith("#") and not t.lower().startswith((VIEWERS_PREFIX, COVER_PREFIX))
-                and _is_pic_line(t)):
-            if not placed:
-                out += pics
-                placed = True
-            continue
-        out.append(l)
-    if not placed:
-        out += pics
-    f.write_text("\n".join(out) + "\n", "utf-8")
 
 
 def new_album(base: Path, title: str) -> Path:
@@ -513,6 +526,9 @@ main{padding:16px 20px 24px;display:grid;gap:18px;grid-template-columns:repeat(a
 .card .d:empty{display:none}
 .card .m{font-size:12px;color:var(--muted);margin-top:3px}
 .card.dir .d{font-weight:600}
+.txt{grid-column:1/-1;max-width:760px;line-height:1.55}
+.txt h3{font-size:22px;margin:14px 0 2px}.txt h4{font-size:18px;margin:12px 0 2px}.txt h5{font-size:16px;margin:10px 0 2px}
+.txt p{margin:6px 0}
 #lb{position:fixed;inset:0;background:#000e;display:none;flex-direction:column;z-index:10}
 #lb.on{display:flex}
 #lb:fullscreen{background:#000}
@@ -549,6 +565,14 @@ const when=p=>(p.taken||'').slice(0,19);
 // the place, unless the description already says it
 const plc=p=>p.place&&!(p.desc||'').toLowerCase().includes(p.place.toLowerCase())?'📍 '+p.place:'';
 let shown=[], cur=0;
+// a little Markdown for album texts: '# ' headings, paragraphs, **bold**, *italic*
+function md(s){let out='', para=[];
+  const inl=t=>esc(t).replace(/\*\*(.+?)\*\*/g,'<b>$1</b>').replace(/\*(.+?)\*/g,'<i>$1</i>');
+  const flush=()=>{if(para.length) out+=`<p>${para.map(inl).join('<br>')}</p>`; para=[];};
+  for(const l of String(s||'').split('\n')){const m=l.match(/^(#{1,3})\s+(.*)$/);
+    if(m){flush(); const h=m[1].length+2; out+=`<h${h}>${inl(m[2])}</h${h}>`;}
+    else if(!l.trim()) flush(); else para.push(l.trim());}
+  flush(); return out;}
 
 $('#crumbs').innerHTML=D.crumbs.map((c,i)=>i<D.crumbs.length-1
   ?`<a href="${esc(c.href)}">${esc(c.label)}</a>`:`<span>${esc(c.label)}</span>`).join(' / ');
@@ -563,6 +587,8 @@ function dirInfo(x){const a=[];
   if(x.pics) a.push(`${x.pics} ${x.pics==1?'kuva':'kuvaa'}`);
   if(x.subs) a.push(`${x.subs} ${x.subs==1?'kansio':'kansiota'}`);
   return a.join(' · ');}
+const card=(p,i)=>`<div class="card" data-i="${i}"><img loading="lazy" src="${esc(p.t)}" alt="${esc(p.desc)}">
+      <div class="cap"><div class="d">${esc(p.desc)}</div><div class="m">${[when(p),plc(p),p.folder?'📁 '+p.folder:(plc(p)?'':p.name)].filter(Boolean).map(esc).join(' · ')}</div></div></div>`;
 function render(){
   const q=$('#q').value.trim().toLowerCase(), only=$('#only').checked;
   if(D.isSearch && !q){grid.innerHTML=''; shown=[];
@@ -571,8 +597,9 @@ function render(){
   const dirs=q?D.dirs.filter(x=>(x.name+' '+x.title).toLowerCase().includes(q)):D.dirs;
   grid.innerHTML=dirs.map(x=>`<a class="card dir" href="${esc(x.href)}"><img loading="lazy" src="${esc(x.cover)}" alt="">
       <div class="cap"><div class="d">${esc(x.title||'📁 '+x.name)}</div><div class="m">${x.info!=null?esc(x.info):(x.title?'📁 '+esc(x.name)+' · ':'')+dirInfo(x)}</div></div></a>`).join('')
-   +shown.map((p,i)=>`<div class="card" data-i="${i}"><img loading="lazy" src="${esc(p.t)}" alt="${esc(p.desc)}">
-      <div class="cap"><div class="d">${esc(p.desc)}</div><div class="m">${[when(p),plc(p),p.folder?'📁 '+p.folder:(plc(p)?'':p.name)].filter(Boolean).map(esc).join(' · ')}</div></div></div>`).join('');
+   +(D.items&&!q&&!only
+     ? D.items.map(it=>it.text!=null?`<div class="txt">${md(it.text)}</div>`:card(D.images[it.img],it.img)).join('')
+     : shown.map(card).join(''));
   const n=D.images.length, d=D.images.filter(x=>x.desc).length;
   $('#msg').textContent=D.isSearch?`${shown.length} osumaa`:(q?`${shown.length} kuvaa löytyi`:(n?`${n} kuvaa, ${d} kuvatekstillä`:''));
 }
@@ -748,7 +775,12 @@ def build(src: Path, out: Path, site_title: str = "", full_access: list[str] | N
         ad = aw / a["slug"]
         imgs, used = [], set()
         cover_file = ""
-        for relp in a["pics"]:
+        items = []
+        for it in a["items"]:
+            if "text" in it:
+                items.append({"text": it["text"]})
+                continue
+            relp = it["pic"]
             p = (src / relp)
             if p not in where:
                 missing += 1
@@ -768,6 +800,7 @@ def build(src: Path, out: Path, site_title: str = "", full_access: list[str] | N
             imgs.append({"name": p.name, "desc": desc, "taken": taken, "place": place,
                          "folder": folder_label(p.parent),
                          "t": _url(SMALL, name), "k": _url(BIG, name)})
+            items.append({"img": len(imgs) - 1})
             if relp == a["cover"]:
                 cover_file = name
         # in the album file's order (the album's own order, not by date)
@@ -781,8 +814,9 @@ def build(src: Path, out: Path, site_title: str = "", full_access: list[str] | N
                       {"label": "Albumit", "href": "../index.html"}, {"label": a["title"], "href": ""}]
         ad.mkdir(parents=True, exist_ok=True)
         f = ad / "index.html"
-        f.write_text(page(a["title"], {"crumbs": crumbs, "title": a["title"], "about": a["about"], "dirs": [],
-                                       "images": imgs, "search": "" if shared else "../../haku.html"}), "utf-8")
+        f.write_text(page(a["title"], {"crumbs": crumbs, "title": a["title"], "about": "", "dirs": [],
+                                       "images": imgs, "items": items,
+                                       "search": "" if shared else "../../haku.html"}), "utf-8")
         produced.add(f)
         if shared:
             viewers = [v for v in a["viewers"] if LOGIN_OK.match(v)]
