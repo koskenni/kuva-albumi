@@ -159,6 +159,89 @@ Another way is to install the programs in Windows' WSL, but then there are
 two master copies of the pictures that must be kept the same (e.g. with
 Syncthing).
 
+## Other tools
+
+### Importing from Google Photos: `takeout_import.py`
+
+Brings Google Photos albums into the archive with the captions written in
+Google Photos. Google's own download (Takeout) leaves the captions in
+separate `.json` files; this puts them into the pictures.
+
+1. Order the download at https://takeout.google.com/: choose only
+   Google Photos and the `.zip` format.
+2. Put the downloaded `takeout-*.zip` files in one folder (no need to
+   unpack them).
+3. Try it first without writing anything:
+
+       python3 takeout_import.py ~/Downloads/takeout ~/Pictures/export/google --dry-run
+
+4. Then run it without `--dry-run`.
+
+Each album becomes a folder `OUT_DIR/<album>/`. Into each picture it
+writes:
+
+- the caption written in Google Photos (comments in shared albums are added
+  as `Name: text`);
+- the date taken and GPS position, when the file doesn't already have them.
+
+The album's title and description go into the folder's `folder.txt`.
+
+Good to know:
+
+- By default only albums are imported; `--all` also imports the
+  "Photos from YYYY" folders.
+- A scanned old picture often has the scanning time as Google's "date
+  taken". That date is skipped when the file or album name says the
+  picture is much older.
+- Google's edited copies (`-edited`, `-muokattu`, …) are matched with the
+  original's data.
+- Pictures already in `OUT_DIR` are not copied again, so the import can be
+  re-run.
+- BMP pictures are converted to PNG, because BMP can't hold a caption.
+
+### Uploading to Google Photos: `google_upload.py`
+
+Uploads one folder to Google Photos as a new album, with each picture's
+caption in Google's own caption field. This is needed because pictures
+uploaded in the browser show the caption inside the file only under
+"Other" in the picture's details.
+
+    python3 google_upload.py ~/Pictures/export/1979c --dry-run
+    python3 google_upload.py ~/Pictures/export/1979c
+
+- The album's name is line 1 of the folder's `folder.txt`, or the folder
+  name; `--album NAME` gives another.
+- The pictures are uploaded in the order they were taken.
+- The files on disk are not changed.
+- Pictures already uploaded are remembered in
+  `~/.local/share/kuva/google-upload.json`. If the upload is interrupted
+  or pictures are added later, just run it again.
+
+It needs a Google Cloud OAuth client, made once (the program prints these
+steps if the client is missing):
+
+1. At https://console.cloud.google.com/ create a project and enable the
+   **Photos Library API**.
+2. Set up the OAuth consent screen (External) and add your own Google
+   account as a test user.
+3. Create an OAuth client ID of type **Desktop app**, download its JSON
+   and save it as `~/.config/kuva/google-client.json`.
+
+On the first run a browser opens for signing in. The permission asked for
+only allows adding photos, not reading or deleting them.
+
+### Captions for Windows: `fill_xpcomment.py`
+
+The viewer already writes the caption into the field that Windows shows as
+"Comments" in a file's properties. For pictures captioned earlier or with
+other programs, this copies the caption there (subfolders included):
+
+    python3 fill_xpcomment.py ~/Pictures/export --dry-run
+    python3 fill_xpcomment.py ~/Pictures/export
+
+Each change is logged with the old value in
+`~/.local/share/kuva/xpcomment.jsonl`.
+
 ## Finnish names
 
 The programs were first written in Finnish, and the Finnish names still

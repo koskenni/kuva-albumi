@@ -7,7 +7,7 @@ Google Photos puts descriptions that are inside the files under "Other";
 only its Library API can set the real description. This script uploads
 the pictures of DIR into a new album (named after line 1 of DIR/folder.txt,
 or the folder name) in time-taken order, with each picture's description
-(the same text the viewer shows, without 📍 place lines). The uploaded copy
+(the same text the viewer shows; the place is not included). The uploaded copy
 leaves out the in-file description fields Google would otherwise show under
 "Other" instead; the files on disk are not changed.
 

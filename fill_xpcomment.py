@@ -3,8 +3,8 @@
 
 Usage:  python3 fill_xpcomment.py DIR [DIR ...] [--dry-run]
 
-The description is the one the viewer shows (same lookup as gallery.py),
-without the "📍 place" lines. Pictures without a description, or whose
+The description is the one the viewer shows (same lookup as gallery.py);
+the place is not included. Pictures without a description, or whose
 XPComment already has the same text, are left alone. Nothing else in the
 file is changed (its modification time is updated). Every change is
 logged to ~/.local/share/kuva/xpcomment.jsonl with the old XPComment.

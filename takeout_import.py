@@ -6,7 +6,9 @@ the pictures of each album into OUT_DIR/<album>/ and writes the description
 you wrote in Google Photos, plus shared-album comments as "Name: text",
 into each copy (XMP dc:description and
 EXIF ImageDescription — the fields viewer.py and gallery.py read).
-Also fills in the date taken and GPS position when the file lacks them.
+Also fills in the date taken and GPS position when the file lacks them,
+and writes the album's title and description into OUT_DIR/<album>/folder.txt.
+Files already in OUT_DIR are not copied again, so the import can be re-run.
 
 Usage:
     python3 takeout_import.py TAKEOUT_DIR OUT_DIR [--all] [--dry-run]
@@ -217,10 +219,12 @@ def main():
             if isinstance(m, dict) and m.get("title"):
                 metas[(m["title"], json_dup_number(PurePosixPath(jk).name))] = m
 
+        # the album's title and description into folder.txt, for the viewer and gallery
         album_desc = ((f["album"] or {}).get("description") or "").strip()
-        if album_desc and not a.dry_run:
+        info = album_dir / "folder.txt"
+        if not a.dry_run and is_album and not info.exists() and not (album_dir / "kansio.txt").exists():
             album_dir.mkdir(parents=True, exist_ok=True)
-            (album_dir / "albumin-kuvaus.txt").write_text(album_desc + "\n", "utf-8")
+            info.write_text(title + "\n" + (album_desc + "\n" if album_desc else ""), "utf-8")
 
         for mk in sorted(f["media"]):
             name = PurePosixPath(mk).name
