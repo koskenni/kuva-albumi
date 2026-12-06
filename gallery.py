@@ -317,6 +317,25 @@ def album_set(f: Path, rel: str, add: bool) -> None:
     f.write_text("\n".join(lines) + "\n", "utf-8")
 
 
+def album_reorder(f: Path, pics: list[str]) -> None:
+    """Rewrite album file F's picture lines as PICS (new order; pictures left
+    out are removed). Title, description, Katsojat/Kansikuva lines and
+    comments stay as they are; the pictures go where the first one was."""
+    out, placed = [], False
+    for l in f.read_text("utf-8", errors="replace").replace("\r", "").rstrip("\n").split("\n"):
+        t = l.strip()
+        if (t and not t.startswith("#") and not t.lower().startswith((VIEWERS_PREFIX, COVER_PREFIX))
+                and _is_pic_line(t)):
+            if not placed:
+                out += pics
+                placed = True
+            continue
+        out.append(l)
+    if not placed:
+        out += pics
+    f.write_text("\n".join(out) + "\n", "utf-8")
+
+
 def new_album(base: Path, title: str) -> Path:
     """Create an empty album file for TITLE; return its path."""
     title = " ".join(title.split())

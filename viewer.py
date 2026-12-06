@@ -32,7 +32,7 @@ from urllib.parse import parse_qs, urlparse
 
 from PIL import Image, ImageOps
 
-from gallery import (ALBUM_DIR, album_files, album_set, chosen_cover, describe, has_edited_copy, folder_info,
+from gallery import (ALBUM_DIR, album_files, album_reorder, album_set, chosen_cover, describe, has_edited_copy, folder_info,
                      natkey, new_album, place_of, read_album, write_folder_info)  # same caption lookup as the static gallery
 
 IMG_EXT = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".webp"}
@@ -134,6 +134,71 @@ def albums_of(p: Path) -> dict:
         out.append({"file": f.name, "title": a["title"], "n": len(a["pics"]),
                     "has": rel in a["pics"], "viewers": a["viewers"]})
     return {"rel": rel, "base": str(album_base()), "albums": out}
+
+
+def safe_album(r: str) -> Path | None:
+    """Resolve a path relative to the album base; refuse anything outside it."""
+    base = album_base()
+    p = (base / r).resolve()
+    return p if base in p.parents else None
+
+
+def album_file(name: str) -> Path:
+    f = album_base() / ALBUM_DIR / name
+    if "/" in name or not name.endswith(".txt") or not f.is_file():
+        raise ValueError(f"Albumia ei löydy: {name}")
+    return f
+
+
+def albums_overview() -> dict:
+    out = []
+    for f in album_files(album_base()):
+        try:
+            a = read_album(f)
+        except OSError:
+            continue
+        cover = a["cover"] if a["cover"] in a["pics"] else (a["pics"][0] if a["pics"] else "")
+        out.append({"file": f.name, "title": a["title"], "n": len(a["pics"]), "viewers": a["viewers"],
+                    "cover": cover if cover and safe_album(cover) and safe_album(cover).is_file() else ""})
+    return {"root": ROOT.name, "base": str(album_base()), "albums": out}
+
+
+def album_view(name: str) -> dict:
+    """An album's pictures in the album's order, with their texts."""
+    f = album_file(name)
+    a = read_album(f)
+    counts = album_counts()
+    items = []
+    for r in a["pics"]:
+        p = safe_album(r)
+        it = {"rel": r, "name": Path(r).name, "folder": Path(r).parent.as_posix()}
+        if p is None or not p.is_file():
+            it["missing"] = True
+        else:
+            desc, taken, place = meta(p)
+            it.update(desc=desc, taken=taken, place=place, date=taken[:10], albums=counts.get(r, 0))
+            if p == ROOT or ROOT in p.parents:
+                it["path"] = rel(p)
+            else:
+                it["ro"] = True  # outside the folder the viewer was started in: view only
+        items.append(it)
+    return {"file": f.name, "title": a["title"], "about": a["about"], "viewers": a["viewers"],
+            "root": ROOT.name, "base": str(album_base()), "images": items}
+
+
+def set_album_order(name: str, order: list) -> dict:
+    """Save a new order (pictures left out are removed from the album)."""
+    f = album_file(name)
+    cur = read_album(f)["pics"]
+    order = [str(x) for x in order]
+    if len(set(order)) != len(order) or not set(order) <= set(cur):
+        raise ValueError("Albumi on muuttunut välillä; lataa sivu uudelleen.")
+    album_reorder(f, order)
+    EDIT_LOG.parent.mkdir(parents=True, exist_ok=True)
+    with open(EDIT_LOG, "a", encoding="utf-8") as log:
+        log.write(json.dumps({"time": datetime.now().isoformat(timespec="seconds"), "album": f.name,
+                              "old_order": cur, "new_order": order}, ensure_ascii=False) + "\n")
+    return album_view(name)
 
 
 def album_counts() -> dict:
@@ -393,11 +458,19 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(HTTPStatus.FORBIDDEN)
             return
         route = urlparse(self.path).path
-        if route not in ("/api/save", "/api/folder", "/api/album"):
+        if route not in ("/api/save", "/api/folder", "/api/album", "/api/albumorder", "/api/albumnew"):
             self.send_error(HTTPStatus.NOT_FOUND)
             return
         try:
             body = json.loads(self.rfile.read(min(int(self.headers.get("Content-Length", 0)), 1 << 20)))
+            if route == "/api/albumorder":
+                res = set_album_order(str(body["file"]), list(body["order"]))
+                self.send(json.dumps(res, ensure_ascii=False).encode(), "application/json")
+                return
+            if route == "/api/albumnew":
+                f = new_album(album_base(), str(body.get("title", "")))
+                self.send(json.dumps({"file": f.name}, ensure_ascii=False).encode(), "application/json")
+                return
             p = safe(body["p"])
             if route == "/api/folder":
                 if p is None or not p.is_dir():
@@ -450,8 +523,18 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         u = urlparse(self.path)
         q = parse_qs(u.query)
-        p = safe(q.get("p", [""])[0])
+        p = safe_album(q["a"][0]) if "a" in q else safe(q.get("p", [""])[0])
         try:
+            if u.path == "/api/albumlist":
+                self.send(json.dumps(albums_overview(), ensure_ascii=False).encode(), "application/json")
+                return
+            if u.path == "/api/albumview":
+                try:
+                    self.send(json.dumps(album_view(q.get("f", [""])[0]), ensure_ascii=False).encode(),
+                              "application/json")
+                except ValueError:
+                    self.send_error(HTTPStatus.NOT_FOUND)
+                return
             if u.path == "/":
                 page = PAGE.replace("__TOKEN__", "" if READ_ONLY else TOKEN)
                 self.send(page.encode(), "text/html; charset=utf-8")
@@ -565,8 +648,25 @@ main{padding:20px;display:grid;gap:18px;grid-template-columns:repeat(auto-fill,m
 #lb .plrow{display:flex;gap:8px;align-items:center;width:min(760px,100%);margin:8px auto 0;font-size:14px;color:#aaa}
 #lb .plrow input{flex:1;min-width:0;font:inherit;font-size:16px;padding:6px 8px;border-radius:6px;border:1px solid #fff6;
   background:#111;color:#eee}
+header a#alblink{color:var(--accent);text-decoration:none;font-size:14px}
+body.albmode header input[type=search],body.albmode header label{display:none}
+.card .ph{color:var(--muted)}
+.acard{cursor:grab}
+.card.dragging{opacity:.35}
+.card.dropL{box-shadow:-5px 0 0 var(--accent)}
+.card.dropR{box-shadow:5px 0 0 var(--accent)}
+.atools{display:flex;gap:6px;align-items:center;margin-top:8px;white-space:normal}
+.atools button{font:inherit;font-size:13px;padding:2px 9px;border-radius:6px;border:1px solid var(--line);
+  background:var(--card);color:var(--fg);cursor:pointer}
+.atools button:hover:not(:disabled){border-color:var(--accent);color:var(--accent)}
+.atools button:disabled{opacity:.3;cursor:default}
+.atools button.rm{margin-left:auto}
+.atools span{color:var(--muted);font-size:12px;min-width:1.6em;text-align:center}
+#folder .tools input{display:inline-block;width:auto;flex:1;min-width:12em;max-width:28em;font-size:15px;font-weight:400;margin:0}
+#folder .ok{color:#3a3}
 </style></head><body>
 <header><div id="crumbs"></div>
+<a id="alblink" href="#@albumit">📚 Albumit</a>
 <input id="q" type="search" placeholder="Hae kuvatekstistä…">
 <label><input id="only" type="checkbox"> vain kuvatekstilliset</label></header>
 <div id="folder"></div><div id="msg"></div><main id="grid"></main>
@@ -580,8 +680,12 @@ const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;',
 const enc=encodeURIComponent;
 let data={dirs:[],images:[]}, shown=[], cur=0;
 
+let albumMode=null;  // null = folder, 'list' = albums page, or the album shown
+const isrc=(p,kind)=>p.path!=null?`/${kind}?p=${enc(p.path)}`:`/${kind}?a=${enc(p.rel)}`;
 async function load(){
   const path=decodeURIComponent(location.hash.slice(1));
+  albumMode=null; document.body.classList.remove('albmode');
+  if(path.startsWith('@')) return loadAlbums(path);
   $('#msg').textContent='Luetaan kuvatietoja…'; grid.innerHTML='';
   const r=await fetch('/api/list?p='+enc(path));
   if(!r.ok){$('#msg').textContent='Kansiota ei löydy.';return}
@@ -599,7 +703,81 @@ function dirInfo(x){const a=[];
   if(x.pics) a.push(`${x.pics} ${x.pics==1?'kuva':'kuvaa'}`);
   if(x.subs) a.push(`${x.subs} ${x.subs==1?'kansio':'kansiota'}`);
   return a.join(' · ')||'tyhjä';}
-function render(){
+async function loadAlbums(h){
+  document.body.classList.add('albmode'); grid.innerHTML=''; fbox.innerHTML=''; shown=[];
+  $('#msg').textContent='Luetaan albumeita…';
+  if(h==='@albumit'){
+    const j=await (await fetch('/api/albumlist')).json();
+    albumMode='list'; data={dirs:[],images:[],title:'',about:'',path:'',root:j.root,cover:''};
+    $('#crumbs').innerHTML=`<a href="#">${esc(j.root)}</a> / Albumit`; document.title='Albumit';
+    $('#msg').textContent=j.albums.length?`${j.albums.length} ${j.albums.length==1?'albumi':'albumia'}`:'Ei vielä albumeita.';
+    grid.innerHTML=j.albums.map(a=>`<a class="card dir" href="#@albumi/${enc(a.file)}">${a.cover
+        ?`<img loading="lazy" src="/thumb?a=${enc(a.cover)}" alt="">`:'<div class="ph">📚</div>'}
+      <div class="cap"><div class="d">${esc(a.title)}</div><div class="m">${a.n} ${a.n==1?'kuva':'kuvaa'}${a.viewers.length?' · 👥 '+esc(a.viewers.join(', ')):''}</div></div></a>`).join('');
+    if(TOKEN){
+      fbox.innerHTML=`<div class="tools"><input class="newa" placeholder="Uuden albumin nimi"><button class="fsave mka">Luo albumi</button><span class="err"></span></div>`;
+      const mk=async()=>{const t=fbox.querySelector('.newa').value.trim(); if(!t) return;
+        try{const r=await fetch('/api/albumnew',{method:'POST',headers:{'Content-Type':'application/json','X-Kuva-Token':TOKEN},
+            body:JSON.stringify({title:t})}); const k=await r.json().catch(()=>({}));
+          if(!r.ok) throw new Error(k.error||('virhe '+r.status)); location.hash='@albumi/'+k.file;}
+        catch(e){fbox.querySelector('.err').textContent='Ei onnistunut: '+e.message}};
+      fbox.querySelector('.mka').onclick=mk;
+      fbox.querySelector('.newa').addEventListener('keydown',e=>{if(e.key==='Enter')mk()});}
+    return;}
+  const r=await fetch('/api/albumview?f='+enc(h.slice('@albumi/'.length)));
+  if(!r.ok){$('#msg').textContent='Albumia ei löydy.';return}
+  showAlbum(await r.json());}
+function showAlbum(a){
+  albumMode=a; data={dirs:[],images:a.images,title:a.title,about:a.about,path:'',root:a.root,cover:''};
+  $('#crumbs').innerHTML=`<a href="#">${esc(a.root)}</a> / <a href="#@albumit">Albumit</a> / ${esc(a.title)}`;
+  document.title=a.title; render();}
+const atools=(i,n)=>`<div class="atools"><button data-mv="-1"${i?'':' disabled'} title="Siirrä aiemmaksi">◀</button><span>${i+1}</span>`
+  +`<button data-mv="1"${i<n-1?'':' disabled'} title="Siirrä myöhemmäksi">▶</button><button class="rm" data-rm="1" title="Poista albumista (kuva itse säilyy)">✕</button></div>`;
+function renderAlbum(){const a=albumMode, n=a.images.length;
+  shown=a.images.filter(p=>!p.missing);
+  fbox.innerHTML=`<h2>${esc(a.title)}</h2>`+(a.about?`<div class="about">${esc(a.about)}</div>`:'')
+    +`<div class="about">${a.viewers.length?'👥 Näkyy myös: '+esc(a.viewers.join(', ')):'Näkyy vain täyden pääsyn tunnuksille.'}</div>`
+    +(TOKEN&&n?`<div class="tools">${n>1?'<button class="bydate">Järjestä kuvausajan mukaan</button>':''}
+      <small>Raahaa kuvaa tai käytä ◀ ▶; järjestys tallentuu heti tiedostoon .albumit/${esc(a.file)}.</small>
+      <span class="ok"></span><span class="err"></span></div>`:'');
+  fbox.querySelector('.bydate')?.addEventListener('click',()=>{
+    a.images=a.images.filter(p=>!p.missing).sort(byTime).concat(a.images.filter(p=>p.missing)); saveOrder();});
+  $('#msg').textContent=n?`${n} ${n==1?'kuva':'kuvaa'}`:'Albumi on tyhjä. Lisää kuvia kansioista: avaa kuva ja valitse 📚 Albumiin.';
+  grid.innerHTML=a.images.map((p,i)=>p.missing
+    ?`<div class="card" data-k="${i}"><div class="ph">?</div><div class="cap"><div class="d">Kuvaa ei löydy</div><div class="m">${esc(p.rel)}</div>${TOKEN?atools(i,n):''}</div></div>`
+    :`<div class="card${TOKEN?' acard':''}" data-i="${shown.indexOf(p)}" data-k="${i}"${TOKEN?' draggable="true"':''}><img loading="lazy" draggable="false" src="${isrc(p,'thumb')}" alt="${esc(p.desc)}">
+      <div class="cap"><div class="d">${esc(p.desc)}</div><div class="m">${[when(p),plc(p),'📁 '+p.folder].filter(Boolean).map(esc).join(' · ')}</div>${TOKEN?atools(i,n):''}</div></div>`).join('');}
+let saving=Promise.resolve();
+function saveOrder(){const a=albumMode; render();
+  const order=a.images.map(p=>p.rel);
+  saving=saving.then(async()=>{
+    const ok=fbox.querySelector('.ok'), err=fbox.querySelector('.err');
+    try{const r=await fetch('/api/albumorder',{method:'POST',headers:{'Content-Type':'application/json','X-Kuva-Token':TOKEN},
+        body:JSON.stringify({file:a.file,order})});
+      const k=await r.json().catch(()=>({}));
+      if(!r.ok) throw new Error(k.error||('virhe '+r.status));
+      if(albumMode===a){const o=fbox.querySelector('.ok'); if(o){o.textContent='Tallennettu ✓'; setTimeout(()=>{if(o.isConnected)o.textContent=''},1500);}}
+    }catch(e){if(albumMode===a){alert('Järjestystä ei tallennettu: '+e.message); load();}}});}
+function albumTool(b){const a=albumMode, k=+b.closest('.card').dataset.k;
+  if(b.dataset.mv){const to=k+(+b.dataset.mv); if(to<0||to>=a.images.length) return;
+    const it=a.images.splice(k,1)[0]; a.images.splice(to,0,it); saveOrder();}
+  else if(b.dataset.rm){if(!confirm('Poistetaanko kuva albumista? (Kuva itse säilyy.)')) return;
+    a.images.splice(k,1); saveOrder();}}
+let dragK=null;
+grid.addEventListener('dragstart',e=>{const c=e.target.closest('.card[data-k]');
+  if(!albumMode||albumMode==='list'||!c||!TOKEN) return;
+  dragK=+c.dataset.k; c.classList.add('dragging'); e.dataTransfer.effectAllowed='move'; e.dataTransfer.setData('text/plain',''+dragK);});
+const clearDrop=()=>grid.querySelectorAll('.dropL,.dropR').forEach(x=>x.classList.remove('dropL','dropR'));
+const leftHalf=(e,c)=>{const r=c.getBoundingClientRect(); return e.clientX<r.left+r.width/2;};
+grid.addEventListener('dragover',e=>{if(dragK===null) return; const c=e.target.closest('.card[data-k]'); if(!c) return;
+  e.preventDefault(); clearDrop(); c.classList.add(leftHalf(e,c)?'dropL':'dropR');});
+grid.addEventListener('drop',e=>{if(dragK===null) return; e.preventDefault(); const c=e.target.closest('.card[data-k]');
+  if(c){const a=albumMode; let to=+c.dataset.k+(leftHalf(e,c)?0:1); if(to>dragK) to--;
+    if(to!==dragK){const it=a.images.splice(dragK,1)[0]; a.images.splice(to,0,it); dragK=null; saveOrder(); return;}}
+  dragK=null; clearDrop();});
+grid.addEventListener('dragend',()=>{dragK=null; grid.querySelectorAll('.dragging').forEach(x=>x.classList.remove('dragging')); clearDrop();});
+function render(){if(albumMode==='list') return; if(albumMode) return renderAlbum(); renderFolder();}
+function renderFolder(){
   const q=$('#q').value.toLowerCase(), only=$('#only').checked;
   shown=data.images.filter(p=>(!q||[p.desc,p.place,p.name].join(' ').toLowerCase().includes(q))&&(!only||p.desc));
   const dirs=q?data.dirs.filter(x=>(x.name+' '+x.title).toLowerCase().includes(q)):data.dirs;
@@ -640,13 +818,13 @@ let editing=false;
 
 const when=p=>(p.taken||'').slice(0,19);  // drop fractions of a second
 const row=(p,mid,dt)=>`<div class="row"><div class="dt">${dt??esc(when(p))}</div><div class="mid">${mid}</div><span class="fn">${esc(p.name)}</span></div>`;
-function caption(){const p=shown[cur]; editing=false;
+function caption(){const p=shown[cur]; editing=false; const ed=TOKEN&&!p.ro;
   cap.innerHTML=row(p,`<span class="d">${esc(p.desc)}</span>`
-    +(TOKEN?'<button class="edit" title="Muokkaa kuvatekstiä, kuvausaikaa ja paikkaa">✎ Muokkaa</button>'
-      +(p.name===data.cover?'<span class="iscover">★ kansikuva</span>'
+    +(ed?'<button class="edit" title="Muokkaa kuvatekstiä, kuvausaikaa ja paikkaa">✎ Muokkaa</button>'
+      +(albumMode?'':p.name===data.cover?'<span class="iscover">★ kansikuva</span>'
         :'<button class="setcover" title="Näytä tämä kuva kansion kuvana kansioluettelossa">☆ Kansikuvaksi</button>')
       +`<button class="albums" title="Lisää kuva albumiin tai poista siitä">📚 ${p.albums?'Albumeissa: '+p.albums:'Albumiin'}</button>`:''),
-    TOKEN?`<div class="dtcol"><button class="editdt" title="Muokkaa kuvausaikaa">${when(p)?esc(when(p))+' ✎':'+ lisää aika'}</button>`
+    ed?`<div class="dtcol"><button class="editdt" title="Muokkaa kuvausaikaa">${when(p)?esc(when(p))+' ✎':'+ lisää aika'}</button>`
       +`<button class="editdt editpl" title="Muokkaa paikkaa">${p.place?'📍 '+esc(p.place)+' ✎':'+ lisää paikka'}</button></div>`
       :esc(when(p))+(plc(p)?`<div class="pl">${esc(plc(p))}</div>`:''));
   cap.querySelector('.edit')?.addEventListener('click',()=>edit());
@@ -694,7 +872,7 @@ async function setCover(){const p=shown[cur], b=cap.querySelector('.setcover'); 
     data.cover=j.cover; caption();
   }catch(e){b.disabled=false; b.textContent='Ei onnistunut: '+e.message}}
 function show(i){cur=(i+shown.length)%shown.length;
-  lb.querySelector('img').src='/img?p='+enc(shown[cur].path);
+  lb.querySelector('img').src=isrc(shown[cur],'img');
   caption(); lb.classList.add('on');}
 function edit(focus){const p=shown[cur]; editing=true;
   cap.innerHTML=row(p,`<div style="width:100%"><textarea aria-label="Kuvateksti">${esc(p.desc)}</textarea>`
@@ -724,7 +902,7 @@ async function save(){const p=shown[cur], btn=cap.querySelector('.save'), err=ca
     const j=await r.json().catch(()=>({}));
     if(!r.ok) throw new Error(j.error||('virhe '+r.status));
     p.desc=j.desc; p.taken=j.taken; p.place=j.place; p.date=j.taken.slice(0,10);
-    data.images.sort(byTime); render();
+    if(!albumMode) data.images.sort(byTime); render();
     const n=data.images.length, d=data.images.filter(x=>x.desc).length;
     $('#msg').textContent=`${n} kuvaa, ${d} kuvatekstillä`;
     const idx=shown.indexOf(p);
@@ -742,7 +920,8 @@ document.addEventListener('fullscreenchange',()=>{
   // in viewing mode, leaving full screen (Esc) also closes the big picture
   if(!document.fullscreenElement && AUTO_FS && lb.classList.contains('on')) lb.classList.remove('on');});
 lb.querySelector('.fs').onclick=fsToggle;
-grid.addEventListener('click',e=>{const c=e.target.closest('.card[data-i]');if(c){show(+c.dataset.i); if(AUTO_FS) fsOn();}});
+grid.addEventListener('click',e=>{const b=e.target.closest('.atools button'); if(b){albumTool(b); return;}
+  const c=e.target.closest('.card[data-i]');if(c){show(+c.dataset.i); if(AUTO_FS) fsOn();}});
 lb.querySelector('.prev').onclick=()=>show(cur-1);
 lb.querySelector('.next').onclick=()=>show(cur+1);
 lb.querySelector('.close').onclick=closeLb;
