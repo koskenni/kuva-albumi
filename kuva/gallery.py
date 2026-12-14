@@ -59,7 +59,8 @@ def picture_folder() -> Path:
 
 
 XMP_DESC_ATTR = re.compile(r'dc:description="([^"]*)"')
-XMP_DESC_ELEM = re.compile(r"<dc:description>.*?<rdf:li[^>]*>(.*?)</rdf:li>", re.S)
+# usually <dc:description><rdf:Alt><rdf:li>…, but some programs write the text directly
+XMP_DESC_ELEM = re.compile(r"<dc:description>\s*(?:<rdf:Alt>\s*<rdf:li[^>]*>(.*?)</rdf:li>|([^<]*)</dc:description>)", re.S)
 XMP_LOCATION = re.compile(r'Iptc4xmpCore:Location(?:="([^"]*)"|>([^<]*)<)')
 
 
@@ -102,8 +103,9 @@ def embedded_description(im: Image.Image) -> str:
     sub = exif.get_ifd(0x8769)
     xmp = _xmp(im)
     m = XMP_DESC_ATTR.search(xmp) or XMP_DESC_ELEM.search(xmp)
-    if m and clean(m.group(1)):
-        return clean(m.group(1))
+    d = clean(next((g for g in m.groups() if g), "")) if m else ""
+    if d:
+        return d
     d = clean(fix_mojibake(str(exif.get(270, ""))))
     if d:
         return d
