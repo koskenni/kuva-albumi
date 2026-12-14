@@ -188,6 +188,17 @@ def embedded_place(im: Image.Image) -> str:
     return clean(v)
 
 
+XMP_PERSONS = re.compile(r"<Iptc4xmpExt:PersonInImage>\s*<rdf:Bag>(.*?)</rdf:Bag>", re.S)
+XMP_LI = re.compile(r"<rdf:li[^>]*>(.*?)</rdf:li>", re.S)
+
+
+def people_of(im: Image.Image) -> list[str]:
+    """The people named in the picture (XMP Iptc4xmpExt:PersonInImage, which
+    the viewer writes together with the face boxes)."""
+    m = XMP_PERSONS.search(_xmp(im))
+    return [n for n in (clean(x) for x in XMP_LI.findall(m.group(1))) if n] if m else []
+
+
 def place_of(path: Path, im: Image.Image) -> str:
     """Where the picture was taken: the place in the file, else the one in
     digiKam's .comments sidecar; '' if none."""
@@ -540,6 +551,7 @@ def render(job) -> tuple:
         with Image.open(src) as im:
             desc, taken = describe(src, im)
             place = place_of(src, im)
+            people = people_of(im)
             mtime = src.stat().st_mtime
             if not (big.exists() and small.exists() and big.stat().st_mtime >= mtime
                     and small.stat().st_mtime >= mtime):
@@ -551,9 +563,9 @@ def render(job) -> tuple:
                 pic.save(big, "JPEG", quality=85, optimize=True, progressive=True)
                 pic.thumbnail((THUMB, THUMB), Image.LANCZOS)
                 pic.save(small, "JPEG", quality=80, optimize=True)
-        return desc, taken, place, ""
+        return desc, taken, place, people, ""
     except Exception as e:
-        return "", "", "", f"{src}: {e}"
+        return "", "", "", [], f"{src}: {e}"
 
 
 def _url(*parts: str) -> str:
@@ -605,6 +617,7 @@ main{padding:16px 20px 24px;display:grid;gap:18px;grid-template-columns:repeat(a
 #lb .fn{text-align:right}
 #lb .pl{display:block;margin-top:2px}
 #lb .mid{text-align:center;white-space:pre-line;min-width:0}
+#lb .ppl{color:#aaa;font-size:14px;margin-top:4px}
 @media (max-width:700px){#lb .row{grid-template-columns:1fr 1fr}#lb .mid{grid-column:1/-1;order:-1}#lb .cap{font-size:16px}}
 #lb button{position:absolute;top:50%;transform:translateY(-50%);background:none;border:0;color:#fff;font-size:44px;cursor:pointer;padding:10px;text-shadow:0 0 6px #000}
 #lb .prev{left:4px}#lb .next{right:4px}
@@ -652,13 +665,14 @@ function dirInfo(x){const a=[];
   if(x.pics) a.push(`${x.pics} ${x.pics==1?'picture':'pictures'}`);
   if(x.subs) a.push(`${x.subs} ${x.subs==1?'folder':'folders'}`);
   return a.join(' · ');}
+const ppl=p=>p.people&&p.people.length?'👤 '+p.people.join(', '):'';
 const card=(p,i)=>`<div class="card" data-i="${i}"><img loading="lazy" src="${esc(p.t)}" alt="${esc(p.desc)}">
-      <div class="cap"><div class="d">${esc(p.desc)}</div><div class="m">${[when(p),plc(p),p.folder?'📁 '+p.folder:(plc(p)?'':p.name)].filter(Boolean).map(esc).join(' · ')}</div></div></div>`;
+      <div class="cap"><div class="d">${esc(p.desc)}</div><div class="m">${[when(p),plc(p),ppl(p),p.folder?'📁 '+p.folder:(plc(p)?'':p.name)].filter(Boolean).map(esc).join(' · ')}</div></div></div>`;
 function render(){
   const q=$('#q').value.trim().toLowerCase(), only=$('#only').checked;
   if(D.isSearch && !q){grid.innerHTML=''; shown=[];
-    $('#msg').textContent=`Type a word to search. The search covers the captions and places of ${D.images.length} pictures.`; return;}
-  shown=D.images.filter(p=>(!q||[p.desc,p.place,p.name,p.folder].join(' ').toLowerCase().includes(q))&&(!only||p.desc));
+    $('#msg').textContent=`Type a word to search. The search covers the captions, places and people of ${D.images.length} pictures.`; return;}
+  shown=D.images.filter(p=>(!q||[p.desc,p.place,p.name,p.folder,...(p.people||[])].join(' ').toLowerCase().includes(q))&&(!only||p.desc));
   const dirs=q?D.dirs.filter(x=>(x.name+' '+x.title).toLowerCase().includes(q)):D.dirs;
   grid.innerHTML=dirs.map(x=>`<a class="card dir" href="${esc(x.href)}"><img loading="lazy" src="${esc(x.cover)}" alt="">
       <div class="cap"><div class="d">${esc(x.title||'📁 '+x.name)}</div><div class="m">${x.info!=null?esc(x.info):(x.title?'📁 '+esc(x.name)+' · ':'')+dirInfo(x)}</div></div></a>`).join('')
@@ -670,7 +684,7 @@ function render(){
 }
 function show(i){cur=(i+shown.length)%shown.length; const p=shown[cur];
   lb.querySelector('img').src=p.k;
-  cap.innerHTML=`<div class="row"><span class="dt">${esc(when(p))}${plc(p)?`<span class="pl">${esc(plc(p))}</span>`:''}</span><div class="mid">${esc(p.desc)}</div>`
+  cap.innerHTML=`<div class="row"><span class="dt">${esc(when(p))}${plc(p)?`<span class="pl">${esc(plc(p))}</span>`:''}</span><div class="mid">${esc(p.desc)}${ppl(p)?`<div class="ppl">${esc(ppl(p))}</div>`:''}</div>`
     +`<span class="fn">${esc(p.folder?p.folder+' / '+p.name:p.name)}</span></div>`;
   if(shown.length>1) new Image().src=shown[(cur+1)%shown.length].k;  // preload the next one
   lb.classList.add('on');}
@@ -784,12 +798,13 @@ def build(src: Path, out: Path, site_title: str = "", full_access: list[str] | N
                          "pics": len(tree[s][1]), "subs": len(tree[s][0])})
         imgs = []
         for p in pics:
-            desc, taken, place, _ = results[where[p]]
-            imgs.append({"name": p.name, "desc": desc, "taken": taken, "place": place,
+            desc, taken, place, people, _ = results[where[p]]
+            pp = {"people": people} if people else {}
+            imgs.append({"name": p.name, "desc": desc, "taken": taken, "place": place, **pp,
                          "t": _url(SMALL, web_name(p)), "k": _url(BIG, web_name(p))})
             produced.update((out / rel / BIG / web_name(p), out / rel / SMALL / web_name(p)))
-            if desc or place:
-                everything.append({"name": p.name, "desc": desc, "taken": taken, "place": place,
+            if desc or place or people:
+                everything.append({"name": p.name, "desc": desc, "taken": taken, "place": place, **pp,
                                    "folder": folder_label(d),
                                    "t": _url(*rel.parts, SMALL, web_name(p)),
                                    "k": _url(*rel.parts, BIG, web_name(p))})
@@ -853,7 +868,7 @@ def build(src: Path, out: Path, site_title: str = "", full_access: list[str] | N
                 print(f"  album {a['file']}: picture not found: {relp}")
                 continue
             _, big, small = jobs[where[p]]
-            desc, taken, place, err = results[where[p]]
+            desc, taken, place, people, err = results[where[p]]
             if err or not big.exists() or not small.exists():
                 continue
             name = "_".join(Path(relp).parts[:-1] + (web_name(p),))
@@ -864,7 +879,7 @@ def build(src: Path, out: Path, site_title: str = "", full_access: list[str] | N
             _hardlink(small, ad / SMALL / name)
             produced.update((ad / BIG / name, ad / SMALL / name))
             imgs.append({"name": p.name, "desc": desc, "taken": taken, "place": place,
-                         "folder": folder_label(p.parent),
+                         **({"people": people} if people else {}), "folder": folder_label(p.parent),
                          "t": _url(SMALL, name), "k": _url(BIG, name)})
             items.append({"img": len(imgs) - 1})
             if relp == a["cover"]:

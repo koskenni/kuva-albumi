@@ -11,6 +11,8 @@ so edits to captions show up on reload. Subfolders can be browsed too.
 By default the viewer is read-only. With --edit, descriptions and the time
 taken and the place can be edited in the full-size view, and pictures added to albums (needs exiftool); every edit is
 logged with the old text to ~/.local/share/kuva/edits.jsonl.
+👤 People shows the people named in the pictures; with --edit, faces can be
+found and named (needs OpenCV, see faces.py).
 Thumbnails are cached in ~/.cache/kuva-thumbs.
 """
 import argparse
@@ -34,8 +36,9 @@ from urllib.parse import parse_qs, urlparse
 
 from PIL import Image, ImageOps
 
+from . import faces
 from .gallery import (album_dir, folder_file, picture_folder, album_files, album_set, write_album, chosen_cover, describe, has_edited_copy, folder_info,
-                     natkey, new_album, place_of, read_album, write_folder_info)  # same caption lookup as the static gallery
+                     natkey, new_album, people_of, place_of, read_album, write_folder_info)  # same caption lookup as the static gallery
 
 IMG_EXT = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".webp"}
 THUMB = 480
@@ -56,17 +59,17 @@ def safe(rel: str) -> Path | None:
     return p if p == ROOT or ROOT in p.parents else None
 
 
-def meta(p: Path) -> tuple[str, str, str]:
-    """(description, time taken, place)"""
+def meta(p: Path) -> tuple[str, str, str, list]:
+    """(description, time taken, place, people)"""
     key = (p, p.stat().st_mtime_ns, _sidecar_mtime(p))
     with _lock:
         if key in _meta_cache:
             return _meta_cache[key]
     try:
         with Image.open(p) as im:
-            val = (*describe(p, im), place_of(p, im))
+            val = (*describe(p, im), place_of(p, im), people_of(im))
     except Exception:
-        val = ("", "", "")
+        val = ("", "", "", [])
     with _lock:
         _meta_cache[key] = val
     return val
@@ -182,8 +185,8 @@ def album_view(name: str) -> dict:
         if p is None or not p.is_file():
             x["missing"] = True
         else:
-            desc, taken, place = meta(p)
-            x.update(desc=desc, taken=taken, place=place, date=taken[:10], albums=counts.get(r, 0))
+            desc, taken, place, people = meta(p)
+            x.update(desc=desc, taken=taken, place=place, people=people, date=taken[:10], albums=counts.get(r, 0))
             if p == ROOT or ROOT in p.parents:
                 x["path"] = rel(p)
             else:
@@ -272,15 +275,142 @@ def listing(d: Path) -> dict:
             dirs.append({"name": c.name, "title": title, "path": rel(c),
                          "cover": rel(first) if first else None, "pics": len(pics), "subs": len(subs)})
         elif c.suffix.lower() in IMG_EXT and not has_edited_copy(c):
-            desc, taken, place = meta(c)
-            imgs.append({"name": c.name, "path": rel(c), "desc": desc, "date": taken[:10], "taken": taken,
-                         "place": place, "albums": counts.get(album_rel(c), 0)})
+            imgs.append(item(c, counts))
     # by time of exposure; pictures without one last, in name order
     imgs.sort(key=lambda r: (not r["taken"], r["taken"], natkey(r["name"])))
     title, about, cov = folder_info(d)
     return {"path": rel(d), "root": ROOT.name, "title": title, "about": about, "cover": cov,
             "file": folder_file(d).name,
             "dirs": dirs, "images": imgs}
+
+
+def item(c: Path, counts: dict) -> dict:
+    """What the page needs to show picture c."""
+    desc, taken, place, people = meta(c)
+    return {"name": c.name, "path": rel(c), "desc": desc, "date": taken[:10], "taken": taken,
+            "place": place, "people": people, "albums": counts.get(album_rel(c), 0)}
+
+
+# ---- faces ----------------------------------------------------------------
+
+_scan = {"done": 0, "total": 0, "running": False}
+
+
+def start_scan() -> None:
+    """Look for faces in all pictures under ROOT, in the background."""
+    with _lock:
+        if _scan["running"]:
+            return
+        _scan.update(done=0, total=0, running=True)
+
+    def run():
+        try:
+            def progress(done, total):
+                _scan.update(done=done, total=total)
+            faces.scan_all(faces.pictures_under(ROOT), progress=progress)
+        finally:
+            _scan["running"] = False
+    threading.Thread(target=run, daemon=True).start()
+
+
+def _inside(path: str) -> Path | None:
+    p = Path(path)
+    return p if ROOT in p.parents and p.is_file() else None
+
+
+def picture_faces(p: Path) -> dict:
+    if faces.missing():
+        return {"faces": [], "error": faces.missing()}
+    faces.scan(p)
+    return {"faces": faces.faces_of(p), "people": meta(p)[3], "names": faces.all_names()}
+
+
+def face_crop(fid: int) -> bytes:
+    """A small square picture of one face (cached like thumbnails)."""
+    row = faces.face_box(fid)
+    if not row or not _inside(row[0]):
+        raise FileNotFoundError
+    p, x, y, w, h = Path(row[0]), *row[1:]
+    st = p.stat()
+    key = hashlib.sha1(f"{p}|{st.st_mtime_ns}|{x:.4f},{y:.4f},{w:.4f},{h:.4f}".encode()).hexdigest()
+    cf = CACHE / key[:2] / (key + "-f.jpg")
+    if not cf.exists():
+        with Image.open(p) as im:
+            im.draft("RGB", (1600, 1600))
+            im = ImageOps.exif_transpose(im).convert("RGB")
+            W, H = im.size
+            side = max(w * W, h * H) * 1.5  # some room around the face
+            cx, cy = (x + w / 2) * W, (y + h / 2) * H
+            box = (int(max(cx - side / 2, 0)), int(max(cy - side / 2, 0)),
+                   int(min(cx + side / 2, W)), int(min(cy + side / 2, H)))
+            t = im.crop(box)
+            t.thumbnail((200, 200))
+            cf.parent.mkdir(parents=True, exist_ok=True)
+            t.save(cf, "JPEG", quality=85)
+    return cf.read_bytes()
+
+
+def people_overview() -> dict:
+    out = {"root": ROOT.name, "running": _scan["running"], "done": _scan["done"], "todo": _scan["total"],
+           "error": faces.missing(), "persons": [], "groups": [], "suggested": {}}
+    if out["error"]:
+        return out
+    pics = faces.pictures_under(ROOT)
+    out["total"] = len(pics)
+    out["unscanned"] = len(faces.needs_scan(pics)) if not _scan["running"] else None
+    out.update(faces.counts(str(ROOT)))
+    out["persons"] = faces.people(str(ROOT))
+    inside = faces.face_ids_under(str(ROOT))
+    sugg = faces.suggestions(sorted(inside))
+    for n, _ in sugg.values():
+        out["suggested"][n] = out["suggested"].get(n, 0) + 1
+    out["groups"] = faces.groups(inside, limit=40)
+    return out
+
+
+def person_view(name: str) -> dict:
+    counts = album_counts()
+    items = []
+    for path in faces.pictures_of(name, str(ROOT)):
+        p = _inside(path)
+        if p:
+            x = item(p, counts)
+            x["folder"] = rel(p.parent)
+            items.append(x)
+    items.sort(key=lambda r: (not r["taken"], r["taken"], natkey(r["name"])))
+    if faces.missing():
+        return {"root": ROOT.name, "name": name, "images": items, "suggest": []}
+    inside = faces.face_ids_under(str(ROOT))
+    sugg = sorted(((s, fid) for fid, (n, s) in faces.suggestions(sorted(inside)).items() if n == name),
+                  reverse=True)
+    return {"root": ROOT.name, "name": name, "images": items, "suggest": [fid for _, fid in sugg]}
+
+
+def face_info(ids: list[int]) -> dict:
+    """{face id: the picture it is in (as in a folder listing), the face's box,
+    and its name if named, or 'ignored'} for faces under ROOT."""
+    counts = album_counts()
+    out = {}
+    for fid, path, x, y, w, h, name, state in faces.face_rows(ids[:300]):
+        p = _inside(path)
+        if p:
+            out[fid] = {**item(p, counts), "folder": rel(p.parent), "box": [x, y, w, h],
+                        "face": name if state == "named" else ("ignored" if state == "ignored" else None)}
+    return out
+
+
+def log_names(changed: dict) -> list:
+    """Log {path: (old persons, new persons)}; forget cached captions."""
+    EDIT_LOG.parent.mkdir(parents=True, exist_ok=True)
+    with open(EDIT_LOG, "a", encoding="utf-8") as log:
+        for path, (old, new) in changed.items():
+            if old != new:
+                log.write(json.dumps({"time": datetime.now().isoformat(timespec="seconds"), "file": path,
+                                      "old_people": old, "new_people": new}, ensure_ascii=False) + "\n")
+    with _lock:
+        for k in [k for k in _meta_cache if str(k[0]) in changed]:
+            del _meta_cache[k]
+    return [rel(Path(p)) for p in changed if _inside(p)]
 
 
 def rel(p: Path) -> str:
@@ -445,7 +575,7 @@ def save_changes(p: Path, text: str | None, taken: str | None,
                             "old": old[0], "new": new[0], "old_taken": old[1], "new_taken": new[1],
                             "old_place": old[2], "new_place": new[2]},
                            ensure_ascii=False) + "\n")
-    return new
+    return new[:3]
 
 
 def save_folder(d: Path, title: str | None = None, about: str | None = None,
@@ -483,13 +613,34 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(HTTPStatus.FORBIDDEN)
             return
         route = urlparse(self.path).path
-        if route not in ("/api/save", "/api/folder", "/api/album", "/api/albumorder", "/api/albumnew"):
+        if route not in ("/api/save", "/api/folder", "/api/album", "/api/albumorder", "/api/albumnew",
+                         "/api/facenames", "/api/facereject", "/api/facerename", "/api/facescan"):
             self.send_error(HTTPStatus.NOT_FOUND)
             return
         try:
             body = json.loads(self.rfile.read(min(int(self.headers.get("Content-Length", 0)), 1 << 20)))
             if route == "/api/albumorder":
                 res = set_album_items(str(body["file"]), list(body["items"]), list(body.get("known", [])))
+                self.send(json.dumps(res, ensure_ascii=False).encode(), "application/json")
+                return
+            if route.startswith("/api/face"):
+                if faces.missing():
+                    raise RuntimeError(faces.missing())
+                res = {}
+                if route == "/api/facescan":
+                    start_scan()
+                elif route == "/api/facereject":
+                    faces.reject([int(i) for i in body["ids"]], str(body["name"]))
+                else:
+                    if route == "/api/facerename":
+                        new = " ".join(str(body["new"]).split())
+                        if not new or new == "-":
+                            raise ValueError("Give the new name")
+                        changed = faces.rename(str(body["old"]), new)
+                    else:
+                        changed = faces.set_names({int(k): (None if v is None else str(v))
+                                                   for k, v in dict(body["names"]).items()})
+                    res["changed"] = log_names(changed)
                 self.send(json.dumps(res, ensure_ascii=False).encode(), "application/json")
                 return
             if route == "/api/albumnew":
@@ -560,11 +711,30 @@ class Handler(BaseHTTPRequestHandler):
                 except ValueError:
                     self.send_error(HTTPStatus.NOT_FOUND)
                 return
+            if u.path == "/api/people":
+                self.send(json.dumps(people_overview(), ensure_ascii=False).encode(), "application/json")
+                return
+            if u.path == "/api/person":
+                self.send(json.dumps(person_view(q.get("name", [""])[0]), ensure_ascii=False).encode(),
+                          "application/json")
+                return
+            if u.path == "/api/faceinfo":
+                ids = [int(i) for i in q.get("ids", [""])[0].split(",") if i.strip().isdigit()]
+                self.send(json.dumps(face_info(ids), ensure_ascii=False).encode(), "application/json")
+                return
+            if u.path == "/face":
+                try:
+                    self.send(face_crop(int(q.get("id", ["0"])[0])), "image/jpeg", cache=True)
+                except (FileNotFoundError, ValueError, OSError):
+                    self.send_error(HTTPStatus.NOT_FOUND)
+                return
             if u.path == "/":
                 page = PAGE.replace("__TOKEN__", "" if READ_ONLY else TOKEN)
                 self.send(page.encode(), "text/html; charset=utf-8")
             elif p is None or not p.exists():
                 self.send_error(HTTPStatus.NOT_FOUND)
+            elif u.path == "/api/faces" and p.is_file():
+                self.send(json.dumps(picture_faces(p), ensure_ascii=False).encode(), "application/json")
             elif u.path == "/api/albums" and p.is_file():
                 self.send(json.dumps(albums_of(p), ensure_ascii=False).encode(), "application/json")
             elif u.path == "/api/list" and p.is_dir():
@@ -697,8 +867,54 @@ body.albmode header input[type=search],body.albmode header label{display:none}
 .tcard textarea{width:100%;min-height:8em;font:inherit;line-height:1.5;padding:8px 10px;border:1px solid var(--line);
   border-radius:6px;background:var(--bg);color:var(--fg);resize:vertical}
 .tcard .help{font-size:12px;color:var(--muted)}
+header a#pplink{color:var(--accent);text-decoration:none;font-size:14px}
+.card img.facepic{aspect-ratio:1;object-fit:cover}
+h3.sect{grid-column:1/-1;margin:12px 0 0;font-size:18px}
+.crops{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0}
+.crops img{width:84px;height:84px;object-fit:cover;border-radius:6px;cursor:pointer;border:2px solid transparent}
+.crops img.off{opacity:.25;border-color:#c33}
+.fc{position:relative;display:inline-flex;flex-direction:column;align-items:center;width:88px}
+.fc .fd{font-size:11px;color:var(--muted);line-height:1.2;min-height:1.2em;white-space:nowrap}
+.fc .open,#folder .fc .open{position:absolute;top:4px;right:4px;margin:0;font-size:14px;line-height:1;padding:3px 5px;
+  border-radius:5px;border:0;background:#000b;color:#fff;cursor:pointer;opacity:0}
+.fc:hover .open,#folder .fc:hover .open{opacity:1}
+.fc.lastseen img{outline:3px solid var(--accent);outline-offset:1px}
+.lastseen:not(.fc){outline:2px dashed var(--accent);outline-offset:4px}
+#peek{position:fixed;z-index:20;background:var(--card);color:var(--fg);border:1px solid var(--line);border-radius:8px;
+  padding:8px;box-shadow:0 6px 24px #0006;pointer-events:none;font-size:13px;max-width:500px;display:none}
+#peek .pw{position:relative;display:block;width:fit-content}
+#peek .pw img{display:block;max-width:480px;max-height:360px;border-radius:4px}
+#peek .bx{position:absolute;border:3px solid #d9a066;border-radius:3px;box-shadow:0 0 0 1px #000a}
+#peek .ln{margin-top:5px}#peek .mu{color:var(--muted)}#peek .hint{font-size:12px;font-style:italic}
+#fo .face.hl{border-color:#fff;border-width:3px;box-shadow:0 0 0 3px #d9a066}
+.gtools{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+.gtools input{font:inherit;padding:4px 8px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--fg);min-width:14em}
+.gtools button{font:inherit;font-size:13px;padding:3px 10px;border-radius:6px;border:1px solid var(--line);background:var(--card);color:var(--fg);cursor:pointer}
+.gtools button:hover{border-color:var(--accent);color:var(--accent)}
+.gtools .err{color:#c33}
+#folder .sugg{margin-top:12px}
+#folder .sugg h3{margin:0;font-size:18px}
+#lb .ppl{color:#aaa;font-size:14px;margin-top:4px;width:100%}
+#lb .cap button.faces{position:static;transform:none;font-size:14px;padding:4px 10px;border-radius:6px;
+  border:1px solid #fff3;background:none;color:#bbb;white-space:nowrap}
+#lb .cap button.faces:hover,#lb .cap button.faces.on{background:#ffffff2a;color:#fff}
+#fo{position:absolute;pointer-events:none}
+#fo .face{position:absolute;border:2px solid #fffb;border-radius:4px;box-shadow:0 0 0 1px #0009;pointer-events:auto;cursor:pointer}
+#fo .face.named{border-color:#8fd88f}
+#fo .face.sug{border-color:#d9a066;border-style:dashed}
+#fo .face .nm{position:absolute;top:100%;left:50%;transform:translateX(-50%);margin-top:3px;background:#000c;color:#fff;
+  font-size:13px;padding:1px 6px;border-radius:4px;white-space:nowrap}
+#fo .face.sug .nm{color:#e8b77f}
+#fo .pop{position:absolute;top:100%;left:50%;transform:translateX(-50%);margin-top:3px;background:#222;border:1px solid #fff5;
+  border-radius:6px;padding:6px;display:flex;gap:6px;z-index:3;cursor:default}
+#fo .pop input{font:inherit;font-size:15px;padding:4px 8px;border-radius:6px;border:1px solid #fff6;background:#111;color:#eee;width:13em}
+#fo .pop button{position:static;transform:none;font-size:14px;padding:4px 10px;border-radius:6px;border:1px solid #fff5;
+  background:#ffffff14;color:#eee;white-space:nowrap}
+#fo .pop button.ok{background:#d9a066;color:#1d1b18;border-color:#d9a066}
+#fo .none{position:absolute;left:50%;top:8px;transform:translateX(-50%);background:#000c;color:#ddd;padding:3px 10px;border-radius:6px;font-size:14px}
 </style></head><body>
 <header><div id="crumbs"></div>
+<a id="pplink" href="#@people">👤 People</a>
 <a id="alblink" href="#@albums">📚 Albums</a>
 <input id="q" type="search" placeholder="Search captions…">
 <label><input id="only" type="checkbox"> only with captions</label></header>
@@ -706,7 +922,8 @@ body.albmode header input[type=search],body.albmode header label{display:none}
 <div id="lb"><img alt=""><div class="cap"></div>
 <button class="prev" aria-label="Previous">‹</button><button class="next" aria-label="Next">›</button>
 <button class="fs" aria-label="Full screen" title="Full screen (F)">⛶</button>
-<button class="close" aria-label="Close">✕</button></div>
+<button class="close" aria-label="Close">✕</button><div id="fo"></div></div>
+<datalist id="names"></datalist><div id="peek"></div>
 <script>
 const $=s=>document.querySelector(s), grid=$('#grid'), lb=$('#lb');
 const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
@@ -717,7 +934,8 @@ let albumMode=null;  // null = folder, 'list' = albums page, or the album shown
 const isrc=(p,kind)=>p.path!=null?`/${kind}?p=${enc(p.path)}`:`/${kind}?a=${enc(p.rel)}`;
 async function load(){
   const path=decodeURIComponent(location.hash.slice(1));
-  albumMode=null; document.body.classList.remove('albmode');
+  albumMode=null; personMode=null; document.body.classList.remove('albmode'); clearTimeout(scanTimer);
+  if(path==='@people'||path.startsWith('@person/')) return loadPeople(path);
   if(path.startsWith('@')) return loadAlbums(path);
   $('#msg').textContent='Reading pictures…'; grid.innerHTML='';
   const r=await fetch('/api/list?p='+enc(path));
@@ -801,7 +1019,7 @@ function renderAlbum(){const a=albumMode, n=a.items.length;
     :x.missing
     ?`<div class="card" data-k="${i}"><div class="ph">?</div><div class="cap"><div class="d">Picture not found</div><div class="m">${esc(x.rel)}</div>${TOKEN?atools(i,n,false,nums[i]):''}</div></div>`
     :`<div class="card${TOKEN?' acard':''}" data-i="${shown.indexOf(x)}" data-k="${i}"${TOKEN?' draggable="true"':''}><img loading="lazy" draggable="false" src="${isrc(x,'thumb')}" alt="${esc(x.desc)}">
-      <div class="cap"><div class="d">${esc(x.desc)}</div><div class="m">${[when(x),plc(x),'📁 '+x.folder].filter(Boolean).map(esc).join(' · ')}</div>${TOKEN?atools(i,n,false,nums[i]):''}</div></div>`).join('');
+      <div class="cap"><div class="d">${esc(x.desc)}</div><div class="m">${[when(x),plc(x),ppl(x),'📁 '+x.folder].filter(Boolean).map(esc).join(' · ')}</div>${TOKEN?atools(i,n,false,nums[i]):''}</div></div>`).join('');
   const ta=grid.querySelector('.tcard textarea');
   if(ta){ta.focus(); ta.setSelectionRange(ta.value.length,ta.value.length);
     ta.addEventListener('keydown',e=>{if(e.key==='Enter'&&(e.ctrlKey||e.metaKey)){e.preventDefault();endEdit(true)}
@@ -853,16 +1071,16 @@ grid.addEventListener('drop',e=>{if(dragK===null) return; e.preventDefault(); co
     if(to!==dragK){const it=a.items.splice(dragK,1)[0]; a.items.splice(to,0,it); dragK=null; saveItems(); return;}}
   dragK=null; clearDrop();});
 grid.addEventListener('dragend',()=>{dragK=null; grid.querySelectorAll('.dragging').forEach(x=>x.classList.remove('dragging')); clearDrop();});
-function render(){if(albumMode==='list') return; if(albumMode) return renderAlbum(); renderFolder();}
+function render(){if(albumMode==='list'||personMode==='list') return; if(albumMode) return renderAlbum(); renderFolder();}
 function renderFolder(){
   const q=$('#q').value.toLowerCase(), only=$('#only').checked;
-  shown=data.images.filter(p=>(!q||[p.desc,p.place,p.name].join(' ').toLowerCase().includes(q))&&(!only||p.desc));
+  shown=data.images.filter(p=>(!q||[p.desc,p.place,p.name,...(p.people||[])].join(' ').toLowerCase().includes(q))&&(!only||p.desc));
   const dirs=q?data.dirs.filter(x=>(x.name+' '+x.title).toLowerCase().includes(q)):data.dirs;
   grid.innerHTML=dirs.map(x=>`<a class="card dir" href="#${enc(x.path)}">${x.cover
       ?`<img loading="lazy" src="/thumb?p=${enc(x.cover)}" alt="">`:'<div class="ph">📁</div>'}
       <div class="cap"><div class="d">${x.title?esc(x.title):'📁 '+esc(x.name)}</div><div class="m">${x.title?'📁 '+esc(x.name)+' · ':''}${dirInfo(x)}</div></div></a>`).join('')
    +shown.map((p,i)=>`<div class="card" data-i="${i}"><img loading="lazy" src="/thumb?p=${enc(p.path)}" alt="${esc(p.desc)}">
-      <div class="cap"><div class="d">${esc(p.desc)}</div><div class="m">${[when(p),plc(p),p.name].filter(Boolean).map(esc).join(' · ')}</div></div></div>`).join('');
+      <div class="cap"><div class="d">${esc(p.desc)}</div><div class="m">${[when(p),plc(p),ppl(p),p.folder!=null?'📁 '+(p.folder||data.root):p.name].filter(Boolean).map(esc).join(' · ')}</div></div></div>`).join('');
 }
 const TOKEN="__TOKEN__";
 // the place, unless the description already says it
@@ -896,9 +1114,10 @@ let editing=false;
 const when=p=>(p.taken||'').slice(0,19);  // drop fractions of a second
 const row=(p,mid,dt)=>`<div class="row"><div class="dt">${dt??esc(when(p))}</div><div class="mid">${mid}</div><span class="fn">${esc(p.name)}</span></div>`;
 function caption(){const p=shown[cur]; editing=false; const ed=TOKEN&&!p.ro;
-  cap.innerHTML=row(p,`<span class="d">${esc(p.desc)}</span>`
+  cap.innerHTML=row(p,`<span class="d">${esc(p.desc)}</span>`+(ppl(p)?`<div class="ppl">${esc(ppl(p))}</div>`:'')
+    +(p.path!=null?`<button class="faces${faceOn?' on':''}" title="Show the faces and their names (P)">👤 ${faceOn?'Hide faces':'Faces'}</button>`:'')
     +(ed?'<button class="edit" title="Edit the caption, time taken and place">✎ Edit</button>'
-      +(albumMode?'':p.name===data.cover?'<span class="iscover">★ cover</span>'
+      +(albumMode||personMode?'':p.name===data.cover?'<span class="iscover">★ cover</span>'
         :'<button class="setcover" title="Show this picture as the cover of the folder in the folder list">☆ Make cover</button>')
       +`<button class="albums" title="Add the picture to an album or remove it">📚 ${p.albums?'In albums: '+p.albums:'Add to album'}</button>`:''),
     ed?`<div class="dtcol"><button class="editdt" title="Edit the time taken">${when(p)?esc(when(p))+' ✎':'+ add time'}</button>`
@@ -908,7 +1127,8 @@ function caption(){const p=shown[cur]; editing=false; const ed=TOKEN&&!p.ro;
   cap.querySelector('.editdt:not(.editpl)')?.addEventListener('click',()=>edit('taken'));
   cap.querySelector('.editpl')?.addEventListener('click',()=>edit('place'));
   cap.querySelector('.setcover')?.addEventListener('click',setCover);
-  cap.querySelector('.albums')?.addEventListener('click',albumPanel);}
+  cap.querySelector('.albums')?.addEventListener('click',albumPanel);
+  cap.querySelector('.faces')?.addEventListener('click',toggleFaces);}
 async function albumPanel(){const p=shown[cur]; editing='album';
   const r=await fetch('/api/albums?p='+enc(p.path)); const j=await r.json().catch(()=>null);
   if(editing!=='album'||shown[cur]!==p) return;
@@ -949,8 +1169,9 @@ async function setCover(){const p=shown[cur], b=cap.querySelector('.setcover'); 
     data.cover=j.cover; caption();
   }catch(e){b.disabled=false; b.textContent='Failed: '+e.message}}
 function show(i){cur=(i+shown.length)%shown.length;
+  fo.innerHTML=''; faceData=null;
   lb.querySelector('img').src=isrc(shown[cur],'img');
-  caption(); lb.classList.add('on');}
+  caption(); lb.classList.add('on'); loadFaces();}
 function edit(focus){const p=shown[cur]; editing=true;
   cap.innerHTML=row(p,`<div style="width:100%"><textarea aria-label="Caption">${esc(p.desc)}</textarea>`
     +`<label class="plrow">📍 Place<input class="place" value="${esc(p.place||'')}" placeholder="e.g. Lake cottage, Lohja"></label>`
@@ -992,7 +1213,7 @@ const AUTO_FS=!TOKEN;
 const fsOn=()=>{if(!document.fullscreenElement) lb.requestFullscreen?.().catch(()=>{});};
 const fsOff=()=>{if(document.fullscreenElement) document.exitFullscreen().catch(()=>{});};
 const fsToggle=()=>document.fullscreenElement?fsOff():fsOn();
-function closeLb(){lb.classList.remove('on'); fsOff();}
+function closeLb(){lb.classList.remove('on'); fsOff(); if(faceReturn) backFromFace();}
 document.addEventListener('fullscreenchange',()=>{
   // in viewing mode, leaving full screen (Esc) also closes the big picture
   if(!document.fullscreenElement && AUTO_FS && lb.classList.contains('on')) lb.classList.remove('on');});
@@ -1004,16 +1225,182 @@ lb.querySelector('.prev').onclick=()=>show(cur-1);
 lb.querySelector('.next').onclick=()=>show(cur+1);
 lb.querySelector('.close').onclick=closeLb;
 document.addEventListener('keydown',e=>{if(!lb.classList.contains('on'))return;
+  if(editing==='face'){if(e.key==='Escape'){e.preventDefault();closePop();} return;}
   if(editing==='album'){if(e.key==='Escape'){e.preventDefault();caption();} return;}
   if(editing){
     if(e.key==='Enter'&&(e.ctrlKey||e.metaKey||e.target.matches('.taken,.place'))){e.preventDefault();save();}
     else if(e.key==='Escape'){e.preventDefault();caption();}
     return;}
   if(e.key==='ArrowLeft')show(cur-1);else if(e.key==='ArrowRight')show(cur+1);else if(e.key==='Escape')closeLb();
-  else if(e.key==='f'||e.key==='F')fsToggle();});
+  else if(e.key==='f'||e.key==='F')fsToggle();
+  else if((e.key==='p'||e.key==='P')&&shown[cur].path!=null)toggleFaces();});
 addEventListener('beforeunload',e=>{if(editing===true)e.preventDefault();});
 $('#q').addEventListener('input',render); $('#only').addEventListener('change',render);
 addEventListener('hashchange',()=>{$('#q').value='';editingText=null;closeLb();load();scrollTo(0,0)});
+
+// ---- people: the People page, a person's page, and faces in the big picture ----
+let personMode=null;  // null = not on people pages, 'list' = the People page, or the person shown
+let scanTimer=null, names=[], faceOn=false, faceData=null;
+const fo=$('#fo');
+const post=async(url,body)=>{
+  const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json','X-Kuva-Token':TOKEN},body:JSON.stringify(body)});
+  const k=await r.json().catch(()=>({})); if(!r.ok) throw new Error(k.error||('error '+r.status)); return k;};
+function fillNames(list){if(list) names=list; $('#names').innerHTML=names.map(n=>`<option value="${esc(n)}">`).join('');}
+const toggleOff=box=>box.querySelectorAll('.crops img').forEach(i=>i.onclick=()=>{i.classList.toggle('off'); box.dispatchEvent(new Event('change'));});
+const picked=box=>[...box.querySelectorAll('.crops img')].map(i=>[i.dataset.id,!i.classList.contains('off')]);
+async function loadPeople(h){
+  document.body.classList.add('albmode'); grid.innerHTML=''; fbox.innerHTML=''; shown=[];
+  if(h.startsWith('@person/')) return loadPerson(h.slice('@person/'.length));
+  personMode='list'; $('#msg').textContent='Reading faces…';
+  const j=await (await fetch('/api/people')).json();
+  if(location.hash!=='#@people') return;
+  $('#crumbs').innerHTML=`<a href="#">${esc(j.root)}</a> / People`; document.title='People';
+  if(j.error){$('#msg').textContent=j.error; return;}
+  fillNames(j.persons.map(x=>x.name));
+  const st=j.running?`Looking for faces… ${j.done} of ${j.todo||'?'} pictures done.`
+    :`Faces looked for in ${j.scanned} of ${j.total} pictures: ${j.faces} faces found, ${j.named} named.`;
+  fbox.innerHTML=`<h2>People</h2><div class="about">${esc(st)}</div>`
+    +(TOKEN&&!j.running&&j.unscanned?`<div class="tools"><button class="fsave scan">Find faces in ${j.unscanned} ${j.unscanned==1?'picture':'pictures'}</button>
+      <small>Takes about ${Math.max(1,Math.round(j.unscanned*0.45/60))} min; you can keep using the viewer meanwhile.</small><span class="err"></span></div>`:'')
+    +(TOKEN&&!j.persons.length&&j.faces?'<div class="about">Start by naming a few people: below, or in the big picture with 👤 Faces. Then the viewer suggests names for the other faces.</div>':'');
+  fbox.querySelector('.scan')?.addEventListener('click',async e=>{e.target.disabled=true;
+    try{await post('/api/facescan',{}); loadPeople('@people');}catch(err){fbox.querySelector('.err').textContent='Failed: '+err.message}});
+  if(j.running) scanTimer=setTimeout(()=>{if(location.hash==='#@people') loadPeople('@people')},3000);
+  $('#msg').textContent=j.persons.length?`${j.persons.length} ${j.persons.length==1?'person':'people'} named`:'No one named yet.';
+  grid.innerHTML=j.persons.map(x=>`<a class="card dir" href="#@person/${enc(x.name)}"><img loading="lazy" class="facepic" src="/face?id=${x.face}" alt="">
+      <div class="cap"><div class="d">${esc(x.name)}</div><div class="m">${x.n} ${x.n==1?'picture':'pictures'}${j.suggested[x.name]?` · ${j.suggested[x.name]} more suggested`:''}</div></div></a>`).join('')
+    +(TOKEN&&j.groups.length?`<h3 class="sect">Faces that look alike, not named yet</h3>`+j.groups.map(g=>`<div class="card tcard grp">
+      <div class="crops">${g.map(crop).join('')}</div>
+      <div class="gtools"><input class="who" list="names" placeholder="Who is this?"><button class="nm">Name them</button>
+      <button class="nf" title="Not faces, or faces to leave unnamed">Not faces</button><small>Click a face to leave it out.</small><span class="err"></span></div></div>`).join(''):'');
+  faceDates(grid);
+  grid.querySelectorAll('.grp').forEach(c=>{toggleOff(c);
+    const go=async v=>{const o={}; picked(c).forEach(([id,on])=>{if(on) o[id]=v}); if(!Object.keys(o).length) return;
+      try{await post('/api/facenames',{names:o}); loadPeople('@people');}catch(e){c.querySelector('.err').textContent='Failed: '+e.message}};
+    const named=()=>{const v=c.querySelector('.who').value.trim(); if(v) go(v)};
+    c.querySelector('.nm').onclick=named;
+    c.querySelector('.who').addEventListener('keydown',e=>{if(e.key==='Enter')named()});
+    c.querySelector('.nf').onclick=()=>go('-');});}
+async function loadPerson(name){
+  personMode={name}; $('#msg').textContent='Reading pictures…';
+  const j=await (await fetch('/api/person?name='+enc(name))).json();
+  if(personMode?.name!==name) return;
+  personMode=j; data={dirs:[],images:j.images,title:j.name,about:'',path:'',root:j.root,cover:''};
+  $('#crumbs').innerHTML=`<a href="#">${esc(j.root)}</a> / <a href="#@people">People</a> / ${esc(j.name)}`; document.title=j.name;
+  document.body.classList.remove('albmode'); showPerson(); render();
+  $('#msg').textContent=j.images.length?`${j.images.length} ${j.images.length==1?'picture':'pictures'}`:'No pictures.';}
+function showPerson(){const j=personMode, ss=j.suggest.slice(0,60);
+  fbox.innerHTML=`<h2>👤 ${esc(j.name)}</h2>`
+    +(TOKEN?`<div class="tools"><button class="ren">✎ Rename</button><span class="err"></span></div>`:'')
+    +(TOKEN&&ss.length?`<div class="sugg"><h3>Is this ${esc(j.name)}?</h3>
+      <small>${j.suggest.length} unnamed ${j.suggest.length==1?'face looks':'faces look'} like ${esc(j.name)}, the closest first${j.suggest.length>ss.length?` (here the first ${ss.length})`:''}. Click the ones that are not ${esc(j.name)}, then confirm.</small>
+      <div class="crops">${ss.map(crop).join('')}</div>
+      <div class="tools"><button class="fsave yes"></button><span class="err"></span></div></div>`:'');
+  fbox.querySelector('.ren')?.addEventListener('click',async()=>{
+    const v=(prompt(`New name for ${j.name} (changes the name in all ${j.images.length} pictures):`,j.name)||'').trim();
+    if(!v||v===j.name) return;
+    try{await post('/api/facerename',{old:j.name,new:v}); location.hash='@person/'+v;}
+    catch(e){fbox.querySelector('.err').textContent='Failed: '+e.message}});
+  const sg=fbox.querySelector('.sugg'); if(!sg) return;
+  const label=()=>{const n=picked(sg).filter(([,on])=>on).length, off=picked(sg).length-n;
+    sg.querySelector('.yes').textContent=(n?`Yes, ${n} ${n==1?'is':'are'} ${j.name}`:'None of these')+(off?` · ${off} not`:'');};
+  toggleOff(sg); sg.addEventListener('change',label); label(); faceDates(sg);
+  sg.querySelector('.yes').onclick=async e=>{e.target.disabled=true; const o={}, no=[];
+    picked(sg).forEach(([id,on])=>on?o[id]=j.name:no.push(id));
+    try{if(no.length) await post('/api/facereject',{ids:no,name:j.name});
+      if(Object.keys(o).length) await post('/api/facenames',{names:o});
+      loadPerson(j.name);}
+    catch(err){e.target.disabled=false; sg.querySelector('.err').textContent='Failed: '+err.message}};}
+const ppl=p=>p.people&&p.people.length?'👤 '+p.people.join(', '):'';
+// A face in a list: the date under it, the whole picture on hover, ⤢ opens the picture.
+const faceInfo={};
+let faceReturn=null, hlFace=null, popFace=false;  // the face opened from a list: marked, naming box open
+const crop=id=>`<span class="fc" data-fid="${id}"><img loading="lazy" src="/face?id=${id}" data-id="${id}">`
+  +`<button class="open">⤢</button><small class="fd"></small></span>`;
+async function getInfo(ids){const need=ids.filter(id=>!faceInfo[id]);
+  for(let k=0;k<need.length;k+=150){
+    const j=await (await fetch('/api/faceinfo?ids='+need.slice(k,k+150).join(','))).json().catch(()=>({}));
+    Object.assign(faceInfo,j);}}
+async function faceDates(box){const els=[...box.querySelectorAll('.fc')], ids=els.map(e=>e.dataset.fid);
+  for(let k=0;k<ids.length;k+=150){await getInfo(ids.slice(k,k+150));
+    els.slice(k,k+150).forEach(e=>{const i=faceInfo[e.dataset.fid]; if(i) e.querySelector('.fd').textContent=(i.taken||'').slice(0,10)||'no date';});}}
+const peek=$('#peek'); let peekT=null;
+document.addEventListener('mouseover',e=>{const fc=e.target.closest('.fc'); if(!fc||fc.contains(e.relatedTarget)) return;
+  clearTimeout(peekT); peekT=setTimeout(()=>showPeek(fc),250);});
+document.addEventListener('mouseout',e=>{const fc=e.target.closest('.fc'); if(!fc||fc.contains(e.relatedTarget)) return;
+  clearTimeout(peekT); peek.style.display='none';});
+async function showPeek(fc){const id=fc.dataset.fid; await getInfo([id]); const i=faceInfo[id];
+  if(!i||!fc.matches(':hover')) return; const [x,y,w,h]=i.box;
+  peek.innerHTML=`<div class="pw"><img src="/thumb?p=${enc(i.path)}" alt=""><div class="bx" style="left:${x*100}%;top:${y*100}%;width:${w*100}%;height:${h*100}%"></div></div>`
+    +`<div class="ln"><b>${esc(when(i)||'No date')}</b>${i.place?' · 📍 '+esc(i.place):''}</div>`
+    +(i.people.length?`<div class="ln">👤 ${esc(i.people.join(', '))}</div>`:'')
+    +(i.desc?`<div class="ln">${esc(i.desc.length>160?i.desc.slice(0,160)+'…':i.desc)}</div>`:'')
+    +`<div class="ln mu">📁 ${esc(i.folder||'')} / ${esc(i.name)}</div>`
+    +(TOKEN?`<div class="ln mu hint">Click the face to leave it out · ⤢ shows the whole picture for naming</div>`:'');
+  peek.style.display='block';
+  const place=()=>{const r=fc.getBoundingClientRect(), pw=peek.offsetWidth, ph=peek.offsetHeight;
+    let left=r.right+10; if(left+pw>innerWidth-8) left=Math.max(8,r.left-pw-10);
+    peek.style.left=left+'px'; peek.style.top=Math.max(8,Math.min(r.top-20,innerHeight-ph-8))+'px';};
+  place(); peek.querySelector('img').onload=place;}
+document.addEventListener('click',e=>{const b=e.target.closest('.fc .open'); if(!b) return;
+  e.preventDefault(); e.stopPropagation(); openFace(b.closest('.fc'));},true);
+async function openFace(fc){const id=fc.dataset.fid; await getInfo([id]); const i=faceInfo[id]; if(!i) return;
+  peek.style.display='none'; clearTimeout(peekT);
+  faceReturn={shown,cur,fc,id}; shown=[{...i}]; faceOn=true; hlFace=+id; popFace=true; show(0);}
+async function backFromFace(){const r=faceReturn; faceReturn=null; shown=r.shown; cur=r.cur; hlFace=null; popFace=false;
+  delete faceInfo[r.id]; await getInfo([r.id]); const i=faceInfo[r.id];
+  let mark=r.fc;  // where you were: this face, or the next one if this one left the list
+  if(i&&i.face){const box=r.fc.closest('.grp,.sugg');
+    mark=r.fc.nextElementSibling?.closest('.fc')||r.fc.previousElementSibling?.closest('.fc')||box;
+    r.fc.remove(); box?.dispatchEvent(new Event('change'));}
+  document.querySelectorAll('.lastseen').forEach(e=>e.classList.remove('lastseen'));
+  if(mark&&mark.isConnected){mark.classList.add('lastseen');
+    const b=mark.getBoundingClientRect(); if(b.top<60||b.bottom>innerHeight) mark.scrollIntoView({block:'center'});}}
+function toggleFaces(){faceOn=!faceOn; if(editing!==true&&editing!=='album') caption(); loadFaces();}
+async function loadFaces(){const p=shown[cur]; fo.innerHTML=''; faceData=null;
+  if(!faceOn||!p||p.path==null) return;
+  const j=await (await fetch('/api/faces?p='+enc(p.path))).json().catch(()=>null);
+  if(!j||shown[cur]!==p||!faceOn) return;
+  faceData=j; if(j.names) fillNames(j.names);
+  if(j.people&&JSON.stringify(p.people||[])!==JSON.stringify(j.people)){p.people=j.people; if(!editing) caption();}
+  drawFaces();}
+function drawFaces(){
+  // redrawing (picture loaded, window resized) keeps an open naming box
+  const openI=fo.querySelector('.pop')?.closest('.face')?.dataset.i, openV=fo.querySelector('.pop input')?.value;
+  fo.innerHTML=''; const img=lb.querySelector('img');
+  if(!faceOn||!faceData||!img.naturalWidth||!lb.classList.contains('on')) return;
+  if(faceData.error){fo.style.cssText='left:0;top:0;width:100%;height:60px'; fo.innerHTML=`<div class="none">${esc(faceData.error)}</div>`; return;}
+  const r=img.getBoundingClientRect(), cs=getComputedStyle(img), px=k=>parseFloat(cs[k])||0;
+  const cw=r.width-px('paddingLeft')-px('paddingRight'), ch=r.height-px('paddingTop')-px('paddingBottom');
+  const s=Math.min(cw/img.naturalWidth,ch/img.naturalHeight), w=img.naturalWidth*s, h=img.naturalHeight*s;
+  fo.style.cssText=`left:${r.left+px('paddingLeft')+(cw-w)/2}px;top:${r.top+px('paddingTop')+(ch-h)/2}px;width:${w}px;height:${h}px`;
+  fo.innerHTML=faceData.faces.map((f,i)=>`<div class="face ${f.name?'named':f.suggest?'sug':''}" data-i="${i}"
+      style="left:${f.x*100}%;top:${f.y*100}%;width:${f.w*100}%;height:${f.h*100}%"
+      title="${TOKEN?'Click to name':''}"><span class="nm">${f.name?esc(f.name):f.suggest?esc(f.suggest)+'?':'?'}</span></div>`).join('')
+    +(faceData.faces.length?'':'<div class="none">No faces found in this picture</div>');
+  const k=hlFace==null?-1:faceData.faces.findIndex(f=>f.id===hlFace), d=k<0?null:fo.querySelector(`.face[data-i="${k}"]`);
+  if(d){d.classList.add('hl'); if(popFace&&TOKEN&&openI==null){popFace=false; facePop(d);}}
+  const o=openI!=null&&fo.querySelector(`.face[data-i="${openI}"]`);
+  if(o&&TOKEN){facePop(o); o.querySelector('.pop input').value=openV;}}
+lb.querySelector('img').addEventListener('load',drawFaces);
+addEventListener('resize',drawFaces);
+fo.addEventListener('click',e=>{const d=e.target.closest('.face'); if(!d||e.target.closest('.pop')||!TOKEN) return;
+  e.stopPropagation(); facePop(d);});
+lb.addEventListener('click',e=>{if(editing==='face'&&!e.target.closest('.pop')) closePop();});
+function closePop(){fo.querySelectorAll('.pop').forEach(x=>x.remove()); if(editing==='face') editing=false;}
+function facePop(d){closePop(); const f=faceData.faces[+d.dataset.i]; editing='face';
+  d.insertAdjacentHTML('beforeend',`<div class="pop"><input list="names" value="${esc(f.name||f.suggest||'')}" placeholder="Name" aria-label="Name">`
+    +`<button class="ok">✓</button>${f.name?'<button class="rm" title="Remove the name from this face">Remove name</button>':''}`
+    +`<button class="nf" title="Not a face, or a face to leave unnamed">Not a face</button></div>`);
+  const pop=d.querySelector('.pop'), inp=pop.querySelector('input'); inp.focus(); inp.select();
+  const go=async v=>{pop.querySelectorAll('button').forEach(b=>b.disabled=true);
+    try{await post('/api/facenames',{names:{[f.id]:v}}); closePop(); await loadFaces();}
+    catch(e){alert('Saving failed: '+e.message); closePop();}};
+  const ok=()=>{const v=inp.value.trim(); if(v) go(v);};
+  pop.querySelector('.ok').onclick=ok;
+  pop.querySelector('.rm')?.addEventListener('click',()=>go(''));
+  pop.querySelector('.nf').onclick=()=>go('-');
+  inp.addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault(); ok();}});}
 load();
 </script></body></html>"""
 

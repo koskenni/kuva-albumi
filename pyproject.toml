@@ -12,6 +12,9 @@ license-files = ["LICENSE"]
 authors = [{ name = "Kimmo Koskenniemi" }]
 requires-python = ">=3.9"
 dependencies = ["Pillow"]
+
+[project.optional-dependencies]
+faces = ["opencv-python-headless>=4.8", "numpy"]
 classifiers = [
     "Programming Language :: Python :: 3",
     "Operating System :: POSIX :: Linux",
@@ -29,6 +32,7 @@ kuva-publish = "kuva.publish:main"
 kuva-xpcomment = "kuva.fill_xpcomment:main"
 kuva-google-upload = "kuva.google_upload:main"
 kuva-takeout-import = "kuva.takeout_import:main"
+kuva-faces = "kuva.faces:main"
 
 [tool.setuptools]
 packages = ["kuva"]

@@ -31,6 +31,7 @@ can be in any language.
 | `kuva-xpcomment` | Copies the caption into the Windows "Comments" field (XPComment) |
 | `kuva-google-upload` | Uploads a folder to Google Photos with its captions |
 | `kuva-takeout-import` | Imports Google Photos albums from Takeout with their captions |
+| `kuva-faces` | Finds the faces in the pictures, for naming them in the viewer (see [People](#people)) |
 
 `viewer.bat` and `publish.bat` run the viewer and publishing from a Windows
 computer over SSH (see [Windows](#windows)).
@@ -91,6 +92,7 @@ The gallery folder also holds:
 | Caption | XMP `dc:description`, EXIF `ImageDescription` and `XPComment` (Windows "Comments"); old copies (EXIF `UserComment`, IPTC caption, `.comments`) are cleared |
 | Place | XMP `Iptc4xmpCore:Location`, IPTC `Sub-location` |
 | Date taken | EXIF `DateTimeOriginal` and the XMP dates |
+| People | XMP `mwg-rs:Regions` (a named box for each face) and `Iptc4xmpExt:PersonInImage` |
 
 Editing updates the file's modification time, so `kuva-publish` (rsync)
 notices the changed pictures.
@@ -109,9 +111,60 @@ is visible only to this computer. You can edit:
 - albums: the 📚 button adds a picture to an album, and the 📚 Albums view
   changes the order (by dragging or with arrows) and adds texts between
   the pictures.
+- the people in a picture (see [People](#people)).
 
 Every change is logged with the old values in
 `~/.local/share/kuva/edits.jsonl`.
+
+## People
+
+The viewer can find the faces in the pictures and help name them. The
+names are written into the picture files, so they show up in the gallery,
+where they can be searched, and in other programs.
+
+Finding faces needs two more Python libraries, OpenCV and NumPy. Install
+the programs with them:
+
+    pipx install "kuva-albumi[faces] @ git+https://github.com/koskenni/kuva-albumi.git"
+
+(or `pip install opencv-python-headless numpy` when running from a clone).
+
+1. Open **👤 People** in the viewer (`kuva-viewer --edit`) and press
+   **Find faces**. It takes about half a second per picture on an ordinary
+   computer, and only new and changed pictures are looked at again later.
+   `kuva-faces` does the same from the command line.
+2. Name a few faces of each person: in the big picture, **👤 Faces** (or
+   the P key) shows a box around each face; click a box and type the name.
+   On the People page, faces that look alike are shown in groups that can be
+   named at once.
+3. The viewer then suggests names for the other faces. On a person's page,
+   **Is this …?** shows the faces that look like that person: click away the
+   wrong ones and confirm the rest. A face that was rejected isn't
+   suggested for that person again.
+
+   Each face shows the date the picture was taken. Hovering over a face
+   shows the whole picture with the face marked, and ⤢ opens it in full
+   size with the naming box ready, so the other people and the setting help
+   to recognise it. When you close the picture, a frame marks where you
+   were in the list (the next face, if you named the one you opened).
+
+Good to know:
+
+- Everything runs on your own computer. The two models (YuNet for finding
+  faces and SFace for comparing them, from OpenCV, Apache 2.0 licence) are
+  downloaded once into `~/.cache/kuva/models`.
+- Faces in small, blurry or faded pictures are not always found, and the
+  same person as a child and as an adult is often not recognised. The
+  suggestions save work, but nothing is named without your confirmation.
+- A name is saved in the picture as a face box (XMP MWG region, the
+  standard that digiKam, Lightroom and others use) and in the list of the
+  people shown (XMP `PersonInImage`). Boxes and names made in those
+  programs are read too.
+- The local database `~/.local/share/kuva/faces.sqlite` keeps where the
+  faces are, the "face prints" used to compare them, and which faces were
+  marked "not a face" or "not this person". It can be deleted; the names
+  stay in the pictures.
+- Every naming is logged with the old names in the edit log.
 
 ## Albums
 
