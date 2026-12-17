@@ -13,14 +13,15 @@ authors = [{ name = "Kimmo Koskenniemi" }]
 requires-python = ">=3.9"
 dependencies = ["Pillow"]
 
-[project.optional-dependencies]
-faces = ["opencv-python-headless>=4.8", "numpy"]
 classifiers = [
     "Programming Language :: Python :: 3",
     "Operating System :: POSIX :: Linux",
     "Environment :: Web Environment",
     "Topic :: Multimedia :: Graphics",
 ]
+
+[project.optional-dependencies]
+faces = ["opencv-python-headless>=4.8", "numpy"]
 
 [project.urls]
 Homepage = "https://github.com/koskenni/kuva-albumi"
