@@ -359,15 +359,51 @@ def scan_all(pics: list[Path], redo: bool = False, progress=None) -> int:
 
 # ---- naming ---------------------------------------------------------------
 
-def faces_of(p: Path) -> list[dict]:
+def faces_of(p: Path, hidden: bool = False) -> list[dict]:
+    """The faces of a picture; with HIDDEN also those marked 'not a face'."""
     key = str(p.resolve())
     with _db_lock:
         rows = db().execute("SELECT id, x, y, w, h, px, name, state, emb IS NOT NULL FROM faces "
-                            "WHERE path=? AND state!='ignored' ORDER BY x", (key,)).fetchall()
+                            "WHERE path=? AND (state!='ignored' OR ?) ORDER BY x", (key, hidden)).fetchall()
     sugg = suggestions([r[0] for r in rows if r[7] == "new" and r[8]])
     return [{"id": i, "x": x, "y": y, "w": w, "h": h, "name": n if s == "named" else None,
-             "suggest": sugg.get(i, (None,))[0]}
+             "suggest": sugg.get(i, (None,))[0], **({"hidden": True} if s == "ignored" else {})}
             for i, x, y, w, h, px, n, s, _ in rows]
+
+
+def snapshot(face_ids) -> list:
+    """How these faces are now, for undoing a change: [[id, name, state, [rejected names]]]."""
+    out = []
+    with _db_lock:
+        con = db()
+        for fid in face_ids:
+            row = con.execute("SELECT name, state FROM faces WHERE id=?", (int(fid),)).fetchone()
+            if row:
+                rej = [n for (n,) in con.execute("SELECT name FROM rejected WHERE face=?", (int(fid),))]
+                out.append([int(fid), row[0], row[1], rej])
+    return out
+
+
+def restore(snap: list) -> dict[str, tuple[list, list]]:
+    """Put faces back as SNAPSHOT recorded them and rewrite their pictures."""
+    con = db()
+    paths: dict[str, list] = {}
+    with _db_lock:
+        for fid, name, state, rej in snap:
+            if state not in ("new", "named", "ignored"):
+                continue
+            row = con.execute("SELECT path FROM faces WHERE id=?", (int(fid),)).fetchone()
+            if not row:
+                continue
+            if row[0] not in paths:
+                paths[row[0]] = [n for (n,) in con.execute(
+                    "SELECT name FROM faces WHERE path=? AND state='named' ORDER BY x", (row[0],))]
+            con.execute("UPDATE faces SET name=?, state=? WHERE id=?",
+                        (str(name) if state == "named" and name else None, state, int(fid)))
+            con.execute("DELETE FROM rejected WHERE face=?", (int(fid),))
+            con.executemany("INSERT OR IGNORE INTO rejected VALUES (?,?)", [(int(fid), str(n)) for n in rej])
+        con.commit()
+    return {path: (old, write_names(Path(path))) for path, old in paths.items()}
 
 
 def set_names(changes: dict[int, str | None]) -> dict[str, tuple[list, list]]:
@@ -392,7 +428,8 @@ def set_names(changes: dict[int, str | None]) -> dict[str, tuple[list, list]]:
                 if row[2] == "named" and row[1]:  # don't suggest the removed name again
                     con.execute("INSERT OR IGNORE INTO rejected VALUES (?,?)", (int(fid), row[1]))
                 con.execute("UPDATE faces SET name=NULL, state='new' WHERE id=?", (int(fid),))
-            con.execute("DELETE FROM faces WHERE id=? AND emb IS NULL AND state!='named'", (int(fid),))
+            # a box read from the file but not recognisable: hide it rather than keep an empty box
+            con.execute("UPDATE faces SET state='ignored' WHERE id=? AND emb IS NULL AND state='new'", (int(fid),))
         con.commit()
     out = {}
     for path, old in paths.items():

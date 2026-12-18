@@ -148,6 +148,11 @@ the programs with them:
    to recognise it. When you close the picture, a frame marks where you
    were in the list (the next face, if you named the one you opened).
 
+   Every change to faces shows an **Undo** link at the top for a few
+   seconds. Boxes marked **Not a face** are hidden; in the big picture,
+   **Show hidden** (or the H key) shows them dotted, and clicking one
+   offers **It is a face**.
+
 Good to know:
 
 - Everything runs on your own computer. The two models (YuNet for finding

@@ -318,11 +318,11 @@ def _inside(path: str) -> Path | None:
     return p if ROOT in p.parents and p.is_file() else None
 
 
-def picture_faces(p: Path) -> dict:
+def picture_faces(p: Path, hidden: bool = False) -> dict:
     if faces.missing():
         return {"faces": [], "error": faces.missing()}
     faces.scan(p)
-    return {"faces": faces.faces_of(p), "people": meta(p)[3], "names": faces.all_names()}
+    return {"faces": faces.faces_of(p, hidden), "people": meta(p)[3], "names": faces.all_names()}
 
 
 def face_crop(fid: int) -> bytes:
@@ -614,7 +614,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         route = urlparse(self.path).path
         if route not in ("/api/save", "/api/folder", "/api/album", "/api/albumorder", "/api/albumnew",
-                         "/api/facenames", "/api/facereject", "/api/facerename", "/api/facescan"):
+                         "/api/facenames", "/api/facereject", "/api/facerename", "/api/facescan",
+                         "/api/faceundo"):
             self.send_error(HTTPStatus.NOT_FOUND)
             return
         try:
@@ -630,7 +631,11 @@ class Handler(BaseHTTPRequestHandler):
                 if route == "/api/facescan":
                     start_scan()
                 elif route == "/api/facereject":
-                    faces.reject([int(i) for i in body["ids"]], str(body["name"]))
+                    ids = [int(i) for i in body["ids"]]
+                    res["undo"] = faces.snapshot(ids)
+                    faces.reject(ids, str(body["name"]))
+                elif route == "/api/faceundo":
+                    res["changed"] = log_names(faces.restore(list(body["undo"])))
                 else:
                     if route == "/api/facerename":
                         new = " ".join(str(body["new"]).split())
@@ -638,8 +643,9 @@ class Handler(BaseHTTPRequestHandler):
                             raise ValueError("Give the new name")
                         changed = faces.rename(str(body["old"]), new)
                     else:
-                        changed = faces.set_names({int(k): (None if v is None else str(v))
-                                                   for k, v in dict(body["names"]).items()})
+                        names = {int(k): (None if v is None else str(v)) for k, v in dict(body["names"]).items()}
+                        res["undo"] = faces.snapshot(names)
+                        changed = faces.set_names(names)
                     res["changed"] = log_names(changed)
                 self.send(json.dumps(res, ensure_ascii=False).encode(), "application/json")
                 return
@@ -734,7 +740,8 @@ class Handler(BaseHTTPRequestHandler):
             elif p is None or not p.exists():
                 self.send_error(HTTPStatus.NOT_FOUND)
             elif u.path == "/api/faces" and p.is_file():
-                self.send(json.dumps(picture_faces(p), ensure_ascii=False).encode(), "application/json")
+                self.send(json.dumps(picture_faces(p, q.get("hidden") == ["1"]), ensure_ascii=False).encode(),
+                          "application/json")
             elif u.path == "/api/albums" and p.is_file():
                 self.send(json.dumps(albums_of(p), ensure_ascii=False).encode(), "application/json")
             elif u.path == "/api/list" and p.is_dir():
@@ -903,6 +910,11 @@ h3.sect{grid-column:1/-1;margin:12px 0 0;font-size:18px}
 #fo .face{position:absolute;border:2px solid #fffb;border-radius:4px;box-shadow:0 0 0 1px #0009;pointer-events:auto;cursor:pointer}
 #fo .face.named{border-color:#8fd88f}
 #fo .face.sug{border-color:#d9a066;border-style:dashed}
+#fo .face.hid{border-color:#fff6;border-style:dotted;box-shadow:none}
+#fo .face.hid .nm{color:#bbb;font-style:italic}
+#undo{position:fixed;left:50%;top:14px;transform:translateX(-50%);z-index:30;display:none;gap:14px;align-items:center;
+  background:#222;color:#eee;padding:10px 16px;border-radius:8px;box-shadow:0 6px 24px #0008;font-size:15px}
+#undo button{background:none;border:0;color:#e8b77f;font:inherit;font-weight:600;cursor:pointer;padding:0;text-decoration:underline}
 #fo .face .nm{position:absolute;top:100%;left:50%;transform:translateX(-50%);margin-top:3px;background:#000c;color:#fff;
   font-size:13px;padding:1px 6px;border-radius:4px;white-space:nowrap}
 #fo .face.sug .nm{color:#e8b77f}
@@ -924,7 +936,7 @@ h3.sect{grid-column:1/-1;margin:12px 0 0;font-size:18px}
 <button class="prev" aria-label="Previous">‹</button><button class="next" aria-label="Next">›</button>
 <button class="fs" aria-label="Full screen" title="Full screen (F)">⛶</button>
 <button class="close" aria-label="Close">✕</button><div id="fo"></div></div>
-<datalist id="names"></datalist><div id="peek"></div>
+<datalist id="names"></datalist><div id="peek"></div><div id="undo" role="status"></div>
 <script>
 const $=s=>document.querySelector(s), grid=$('#grid'), lb=$('#lb');
 const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
@@ -1117,6 +1129,7 @@ const row=(p,mid,dt)=>`<div class="row"><div class="dt">${dt??esc(when(p))}</div
 function caption(){const p=shown[cur]; editing=false; const ed=TOKEN&&!p.ro;
   cap.innerHTML=row(p,`<span class="d">${esc(p.desc)}</span>`+(ppl(p)?`<div class="ppl">${esc(ppl(p))}</div>`:'')
     +(p.path!=null?`<button class="faces${faceOn?' on':''}" title="Show the faces and their names (P)">👤 ${faceOn?'Hide faces':'Faces'}</button>`:'')
+    +(p.path!=null&&faceOn&&TOKEN?`<button class="faces hidf${showHidden?' on':''}" title="Also show the boxes marked 'not a face' (H)">${showHidden?'Hide the hidden':'Show hidden'}</button>`:'')
     +(ed?'<button class="edit" title="Edit the caption, time taken and place">✎ Edit</button>'
       +(albumMode||personMode?'':p.name===data.cover?'<span class="iscover">★ cover</span>'
         :'<button class="setcover" title="Show this picture as the cover of the folder in the folder list">☆ Make cover</button>')
@@ -1129,7 +1142,8 @@ function caption(){const p=shown[cur]; editing=false; const ed=TOKEN&&!p.ro;
   cap.querySelector('.editpl')?.addEventListener('click',()=>edit('place'));
   cap.querySelector('.setcover')?.addEventListener('click',setCover);
   cap.querySelector('.albums')?.addEventListener('click',albumPanel);
-  cap.querySelector('.faces')?.addEventListener('click',toggleFaces);}
+  cap.querySelector('.faces:not(.hidf)')?.addEventListener('click',toggleFaces);
+  cap.querySelector('.hidf')?.addEventListener('click',toggleHidden);}
 async function albumPanel(){const p=shown[cur]; editing='album';
   const r=await fetch('/api/albums?p='+enc(p.path)); const j=await r.json().catch(()=>null);
   if(editing!=='album'||shown[cur]!==p) return;
@@ -1234,14 +1248,15 @@ document.addEventListener('keydown',e=>{if(!lb.classList.contains('on'))return;
     return;}
   if(e.key==='ArrowLeft')show(cur-1);else if(e.key==='ArrowRight')show(cur+1);else if(e.key==='Escape')closeLb();
   else if(e.key==='f'||e.key==='F')fsToggle();
-  else if((e.key==='p'||e.key==='P')&&shown[cur].path!=null)toggleFaces();});
+  else if((e.key==='p'||e.key==='P')&&shown[cur].path!=null)toggleFaces();
+  else if((e.key==='h'||e.key==='H')&&faceOn&&TOKEN)toggleHidden();});
 addEventListener('beforeunload',e=>{if(editing===true)e.preventDefault();});
 $('#q').addEventListener('input',render); $('#only').addEventListener('change',render);
 addEventListener('hashchange',()=>{$('#q').value='';editingText=null;closeLb();load();scrollTo(0,0)});
 
 // ---- people: the People page, a person's page, and faces in the big picture ----
 let personMode=null;  // null = not on people pages, 'list' = the People page, or the person shown
-let scanTimer=null, names=[], faceOn=false, faceData=null;
+let scanTimer=null, names=[], faceOn=false, faceData=null, showHidden=false;
 const fo=$('#fo');
 const post=async(url,body)=>{
   const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json','X-Kuva-Token':TOKEN},body:JSON.stringify(body)});
@@ -1277,7 +1292,10 @@ async function loadPeople(h){
   faceDates(grid);
   grid.querySelectorAll('.grp').forEach(c=>{toggleOff(c);
     const go=async v=>{const o={}; picked(c).forEach(([id,on])=>{if(on) o[id]=v}); if(!Object.keys(o).length) return;
-      try{await post('/api/facenames',{names:o}); loadPeople('@people');}catch(e){c.querySelector('.err').textContent='Failed: '+e.message}};
+      const n=Object.keys(o).length;
+      try{const r=await post('/api/facenames',{names:o}); loadPeople('@people');
+        offerUndo(r.undo, v==='-'?`${n} marked as not faces`:`${n} named ${v}`);}
+      catch(e){c.querySelector('.err').textContent='Failed: '+e.message}};
     const named=()=>{const v=c.querySelector('.who').value.trim(); if(v) go(v)};
     c.querySelector('.nm').onclick=named;
     c.querySelector('.who').addEventListener('keydown',e=>{if(e.key==='Enter')named()});
@@ -1308,9 +1326,11 @@ function showPerson(){const j=personMode, ss=j.suggest.slice(0,60);
   toggleOff(sg); sg.addEventListener('change',label); label(); faceDates(sg);
   sg.querySelector('.yes').onclick=async e=>{e.target.disabled=true; const o={}, no=[];
     picked(sg).forEach(([id,on])=>on?o[id]=j.name:no.push(id));
-    try{if(no.length) await post('/api/facereject',{ids:no,name:j.name});
-      if(Object.keys(o).length) await post('/api/facenames',{names:o});
-      loadPerson(j.name);}
+    try{const n=Object.keys(o).length, u=[];
+      if(no.length) u.push(...(await post('/api/facereject',{ids:no,name:j.name})).undo||[]);
+      if(n) u.push(...(await post('/api/facenames',{names:o})).undo||[]);
+      loadPerson(j.name);
+      offerUndo(u, [n?`${n} named ${j.name}`:'',no.length?`${no.length} marked as not ${j.name}`:''].filter(Boolean).join(', '));}
     catch(err){e.target.disabled=false; sg.querySelector('.err').textContent='Failed: '+err.message}};}
 const ppl=p=>p.people&&p.people.length?'👤 '+p.people.join(', '):'';
 // A face in a list: the date under it, the whole picture on hover, ⤢ opens the picture.
@@ -1357,10 +1377,19 @@ async function backFromFace(){const r=faceReturn; faceReturn=null; shown=r.shown
   document.querySelectorAll('.lastseen').forEach(e=>e.classList.remove('lastseen'));
   if(mark&&mark.isConnected){mark.classList.add('lastseen');
     const b=mark.getBoundingClientRect(); if(b.top<60||b.bottom>innerHeight) mark.scrollIntoView({block:'center'});}}
-function toggleFaces(){faceOn=!faceOn; if(editing!==true&&editing!=='album') caption(); loadFaces();}
+function toggleFaces(){faceOn=!faceOn; if(!faceOn) showHidden=false; if(editing!==true&&editing!=='album') caption(); loadFaces();}
+function toggleHidden(){showHidden=!showHidden; if(editing!==true&&editing!=='album') caption(); loadFaces();}
+// After each change to faces, an Undo link for a while
+const undoBar=$('#undo'); let undoT=null;
+function offerUndo(snap,text){if(!snap||!snap.length) return; clearTimeout(undoT);
+  undoBar.innerHTML=`<span>${esc(text)}</span><button>Undo</button>`; undoBar.style.display='flex';
+  undoBar.querySelector('button').onclick=async()=>{undoBar.style.display='none';
+    try{await post('/api/faceundo',{undo:snap}); if(lb.classList.contains('on')) loadFaces(); else load();}
+    catch(e){alert('Undo failed: '+e.message)}};
+  undoT=setTimeout(()=>undoBar.style.display='none',15000);}
 async function loadFaces(){const p=shown[cur]; fo.innerHTML=''; faceData=null;
   if(!faceOn||!p||p.path==null) return;
-  const j=await (await fetch('/api/faces?p='+enc(p.path))).json().catch(()=>null);
+  const j=await (await fetch('/api/faces?p='+enc(p.path)+(showHidden?'&hidden=1':''))).json().catch(()=>null);
   if(!j||shown[cur]!==p||!faceOn) return;
   faceData=j; if(j.names) fillNames(j.names);
   if(j.people&&JSON.stringify(p.people||[])!==JSON.stringify(j.people)){p.people=j.people; if(!editing) caption();}
@@ -1375,9 +1404,9 @@ function drawFaces(){
   const cw=r.width-px('paddingLeft')-px('paddingRight'), ch=r.height-px('paddingTop')-px('paddingBottom');
   const s=Math.min(cw/img.naturalWidth,ch/img.naturalHeight), w=img.naturalWidth*s, h=img.naturalHeight*s;
   fo.style.cssText=`left:${r.left+px('paddingLeft')+(cw-w)/2}px;top:${r.top+px('paddingTop')+(ch-h)/2}px;width:${w}px;height:${h}px`;
-  fo.innerHTML=faceData.faces.map((f,i)=>`<div class="face ${f.name?'named':f.suggest?'sug':''}" data-i="${i}"
+  fo.innerHTML=faceData.faces.map((f,i)=>`<div class="face ${f.hidden?'hid':f.name?'named':f.suggest?'sug':''}" data-i="${i}"
       style="left:${f.x*100}%;top:${f.y*100}%;width:${f.w*100}%;height:${f.h*100}%"
-      title="${TOKEN?'Click to name':''}"><span class="nm">${f.name?esc(f.name):f.suggest?esc(f.suggest)+'?':'?'}</span></div>`).join('')
+      title="${TOKEN?'Click to name':''}"><span class="nm">${f.hidden?'not a face':f.name?esc(f.name):f.suggest?esc(f.suggest)+'?':'?'}</span></div>`).join('')
     +(faceData.faces.length?'':'<div class="none">No faces found in this picture</div>');
   const k=hlFace==null?-1:faceData.faces.findIndex(f=>f.id===hlFace), d=k<0?null:fo.querySelector(`.face[data-i="${k}"]`);
   if(d){d.classList.add('hl'); if(popFace&&TOKEN&&openI==null){popFace=false; facePop(d);}}
@@ -1392,15 +1421,17 @@ function closePop(){fo.querySelectorAll('.pop').forEach(x=>x.remove()); if(editi
 function facePop(d){closePop(); const f=faceData.faces[+d.dataset.i]; editing='face';
   d.insertAdjacentHTML('beforeend',`<div class="pop"><input list="names" value="${esc(f.name||f.suggest||'')}" placeholder="Name" aria-label="Name">`
     +`<button class="ok">✓</button>${f.name?'<button class="rm" title="Remove the name from this face">Remove name</button>':''}`
-    +`<button class="nf" title="Not a face, or a face to leave unnamed">Not a face</button></div>`);
+    +(f.hidden?`<button class="rm" title="Show this box as an unnamed face again">It is a face</button>`
+      :`<button class="nf" title="Not a face, or a face to leave unnamed">Not a face</button>`)+`</div>`);
   const pop=d.querySelector('.pop'), inp=pop.querySelector('input'); inp.focus(); inp.select();
   const go=async v=>{pop.querySelectorAll('button').forEach(b=>b.disabled=true);
-    try{await post('/api/facenames',{names:{[f.id]:v}}); closePop(); await loadFaces();}
+    try{const r=await post('/api/facenames',{names:{[f.id]:v}}); closePop(); await loadFaces();
+      offerUndo(r.undo, v==='-'?'Marked as not a face':v?'Named '+v:f.hidden?'Shown as a face again':'Name removed');}
     catch(e){alert('Saving failed: '+e.message); closePop();}};
   const ok=()=>{const v=inp.value.trim(); if(v) go(v);};
   pop.querySelector('.ok').onclick=ok;
   pop.querySelector('.rm')?.addEventListener('click',()=>go(''));
-  pop.querySelector('.nf').onclick=()=>go('-');
+  pop.querySelector('.nf')?.addEventListener('click',()=>go('-'));
   inp.addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault(); ok();}});}
 load();
 </script></body></html>"""
