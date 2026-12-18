@@ -616,6 +616,8 @@ main{padding:16px 20px 24px;display:grid;gap:18px;grid-template-columns:repeat(a
 #lb .cap{color:#eee;padding:12px 20px 16px;font-size:18px}
 #lb .row{display:grid;grid-template-columns:minmax(6em,1fr) minmax(0,4fr) minmax(6em,1fr);gap:16px;align-items:center}
 #lb .dt,#lb .fn{color:#aaa;font-size:13px;overflow-wrap:anywhere}
+#lb .dt{color:#ddd;font-size:inherit;overflow-wrap:normal}  /* the date matters to everyone: caption size */
+#lb .dt .pl{color:#aaa;font-size:14px}
 #lb .fn{text-align:right}
 #lb .pl{display:block;margin-top:2px}
 #lb .mid{text-align:center;white-space:pre-line;min-width:0}

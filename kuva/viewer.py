@@ -799,6 +799,7 @@ main{padding:20px;display:grid;gap:18px;grid-template-columns:repeat(auto-fill,m
 #lb .row{display:grid;grid-template-columns:minmax(6em,1fr) minmax(0,4fr) minmax(6em,1fr);gap:16px;align-items:center}
 #lb .dt,#lb .fn{color:#aaa;font-size:13px;overflow-wrap:anywhere}
 #lb .dt{text-align:left}#lb .fn{text-align:right}
+#lb .dt{color:#ddd;font-size:inherit;overflow-wrap:normal}
 #lb .mid{display:flex;flex-wrap:wrap;gap:6px 14px;align-items:center;justify-content:center;text-align:center;min-width:0}
 #lb .mid .d{white-space:pre-line}
 #lb .cap small{display:block;color:#aaa;font-size:13px;margin-top:6px;text-align:center}
@@ -824,7 +825,7 @@ main{padding:20px;display:grid;gap:18px;grid-template-columns:repeat(auto-fill,m
 #lb .cap .tools span{border:0;background:none;color:#f99}
 #lb textarea{width:min(760px,100%);min-height:5.5em;font:inherit;font-size:17px;line-height:1.4;padding:8px 10px;
   border-radius:6px;border:1px solid #fff6;background:#111;color:#eee;resize:vertical;display:block;margin:0 auto}
-#lb .cap button.editdt{position:static;transform:none;font:inherit;font-size:13px;color:#aaa;background:none;
+#lb .cap button.editdt{position:static;transform:none;font:inherit;color:#ddd;background:none;
   border:1px dashed #fff4;border-radius:6px;padding:3px 8px;cursor:pointer;text-align:left}
 #lb .cap button.editdt:hover{color:#fff;border-color:#fffa;background:#ffffff14}
 #lb .tk{display:flex;flex-direction:column;gap:4px;font-size:13px;color:#aaa}
