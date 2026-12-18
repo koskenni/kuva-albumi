@@ -48,6 +48,7 @@ MODEL_FILES = {  # file: (url, sha256)
         "0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79"),
 }
 WORK = 1600       # faces are looked for in a copy at most this big, px
+SMALL = 640       # ... and in one this big, for large faces (see detect)
 MIN_SCORE = 0.7   # how sure the detector must be that it is a face
 MIN_PX = 28       # smaller faces (in the WORK copy) are too blurry to compare
 SUGGEST = 0.5     # cosine similarity needed to suggest a name
@@ -145,24 +146,48 @@ def detect(p: Path) -> tuple[int, int, list[dict]]:
         im.draft("RGB", (WORK, WORK))
         work = ImageOps.exif_transpose(im).convert("RGB")
     work.thumbnail((WORK, WORK))
-    a = cv2.cvtColor(np.asarray(work), cv2.COLOR_RGB2BGR)
-    ww, wh = a.shape[1], a.shape[0]
-    out = []
+    # The detector is unsure of faces much bigger than about 300 px: a face
+    # filling half of a close-up gets a score of 0.1-0.5 in the WORK copy but
+    # about 0.9 in a copy of SMALL px. Both copies are looked at; a face found
+    # in both is kept once, from the copy where the detector is surer.
+    copies = [work]
+    if max(work.size) > SMALL:
+        small = work.copy()
+        small.thumbnail((SMALL, SMALL))
+        copies.append(small)
+    out: list[dict] = []
     with _model_lock:
         det, rec = _models_ready()
-        det.setInputSize((ww, wh))
-        _, found = det.detect(a)
-        for r in ([] if found is None else found):
-            x, y, w, h = (float(v) for v in r[:4])
-            x0, y0 = max(x, 0), max(y, 0)
-            x1, y1 = min(x + w, ww), min(y + h, wh)
-            if x1 - x0 < 8 or y1 - y0 < 8:
-                continue
-            emb = rec.feature(rec.alignCrop(a, r)).astype("float32").ravel()
-            emb /= np.linalg.norm(emb) or 1
-            out.append({"x": x0 / ww, "y": y0 / wh, "w": (x1 - x0) / ww, "h": (y1 - y0) / wh,
-                        "px": min(x1 - x0, y1 - y0), "score": float(r[-1]), "emb": emb.tobytes()})
+        for copy in copies:
+            a = cv2.cvtColor(np.asarray(copy), cv2.COLOR_RGB2BGR)
+            ww, wh = a.shape[1], a.shape[0]
+            k = work.width / ww  # px are counted in the WORK copy
+            det.setInputSize((ww, wh))
+            _, found = det.detect(a)
+            for r in ([] if found is None else found):
+                x, y, w, h = (float(v) for v in r[:4])
+                x0, y0 = max(x, 0), max(y, 0)
+                x1, y1 = min(x + w, ww), min(y + h, wh)
+                if x1 - x0 < 8 or y1 - y0 < 8:
+                    continue
+                f = {"x": x0 / ww, "y": y0 / wh, "w": (x1 - x0) / ww, "h": (y1 - y0) / wh,
+                     "px": min(x1 - x0, y1 - y0) * k, "score": float(r[-1])}
+                same = [o for o in out if _iou(o, f) > 0.4 or _inside(o, f) > 0.6]
+                if same and max(o["score"] for o in same) >= f["score"]:
+                    continue
+                emb = rec.feature(rec.alignCrop(a, r)).astype("float32").ravel()
+                emb /= np.linalg.norm(emb) or 1
+                f["emb"] = emb.tobytes()
+                out = [o for o in out if o not in same] + [f]
     return W, H, out
+
+
+def _inside(a, b) -> float:
+    """How much of the smaller of two boxes is inside the other: the
+    detector may find a face also as a smaller box inside its right box."""
+    ix = max(0, min(a["x"] + a["w"], b["x"] + b["w"]) - max(a["x"], b["x"]))
+    iy = max(0, min(a["y"] + a["h"], b["y"] + b["h"]) - max(a["y"], b["y"]))
+    return ix * iy / (min(a["w"] * a["h"], b["w"] * b["h"]) or 1)
 
 
 def _iou(a, b) -> float:
