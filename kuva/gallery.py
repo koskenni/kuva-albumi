@@ -24,6 +24,7 @@ import os
 import re
 import shutil
 import sys
+import time
 import urllib.parse
 import xml.etree.ElementTree as ET
 from concurrent.futures import ProcessPoolExecutor
@@ -544,30 +545,67 @@ def _to_srgb(im: Image.Image) -> Image.Image:
     return im.convert("RGB")
 
 
+def _retry(fn, tries: int = 3, wait: float = 1.0):
+    """FN(), tried again after a pause if it fails with an OSError: on a
+    network file system (e.g. the web server's), errors such as 'Stale file
+    handle' are usually gone a moment later."""
+    for i in range(tries):
+        try:
+            return fn()
+        except OSError:
+            if i == tries - 1:
+                raise
+            time.sleep(wait)
+
+
+def _save_jpeg(pic: Image.Image, dest: Path, **options) -> None:
+    """Save under a temporary name and rename, so that a half-written or
+    stale copy is never in DEST's place. A .tmp left behind by a failure is
+    removed at the end of build()."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(dest.name + ".tmp")
+    pic.save(tmp, "JPEG", **options)
+    os.replace(tmp, dest)
+
+
+def _make_copies(src: Path, big: Path, small: Path) -> None:
+    """(Re)make the web copies if they are missing or older than the picture."""
+    mtime = src.stat().st_mtime
+    if (big.exists() and small.exists() and big.stat().st_mtime >= mtime
+            and small.stat().st_mtime >= mtime):
+        return
+    with Image.open(src) as im:
+        im.draft("RGB", (WEB, WEB))
+        pic = _to_srgb(ImageOps.exif_transpose(im))
+    pic.thumbnail((WEB, WEB), Image.LANCZOS)
+    _save_jpeg(pic, big, quality=85, optimize=True, progressive=True)
+    pic.thumbnail((THUMB, THUMB), Image.LANCZOS)
+    _save_jpeg(pic, small, quality=80, optimize=True)
+
+
 def render(job) -> tuple:
     """Read one picture's description, date and place; (re)make its web copies if
     they are missing or older than the picture. The copies carry no
-    metadata at all (no GPS position etc.)."""
+    metadata at all (no GPS position etc.).
+
+    The two are separate: if the copies can't be made, the picture keeps its
+    caption, date, place and people in the gallery. Errors of the file
+    system are tried again (see _retry)."""
     src, big, small = job
-    try:
+
+    def read_meta():
         with Image.open(src) as im:
             desc, taken = describe(src, im)
-            place = place_of(src, im)
-            people = people_of(im)
-            mtime = src.stat().st_mtime
-            if not (big.exists() and small.exists() and big.stat().st_mtime >= mtime
-                    and small.stat().st_mtime >= mtime):
-                im.draft("RGB", (WEB, WEB))
-                pic = _to_srgb(ImageOps.exif_transpose(im))
-                pic.thumbnail((WEB, WEB), Image.LANCZOS)
-                big.parent.mkdir(parents=True, exist_ok=True)
-                small.parent.mkdir(parents=True, exist_ok=True)
-                pic.save(big, "JPEG", quality=85, optimize=True, progressive=True)
-                pic.thumbnail((THUMB, THUMB), Image.LANCZOS)
-                pic.save(small, "JPEG", quality=80, optimize=True)
-        return desc, taken, place, people, ""
+            return desc, taken, place_of(src, im), people_of(im)
+    try:
+        desc, taken, place, people = _retry(read_meta)
     except Exception as e:
         return "", "", "", [], f"{src}: {e}"
+    try:
+        _retry(lambda: _make_copies(src, big, small))
+    except Exception as e:
+        return desc, taken, place, people, f"{src}: web copies not made: {e}"
+    return desc, taken, place, people, ""
 
 
 def _url(*parts: str) -> str:
