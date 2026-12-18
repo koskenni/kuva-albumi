@@ -153,6 +153,11 @@ the programs with them:
    **Show hidden** (or the H key) shows them dotted, and clicking one
    offers **It is a face**.
 
+   A box can be moved and resized: click it, then drag its middle or its
+   corners. **＋ Add face** (or the A key) draws a box around a face that
+   wasn't found; drag over the face and name it. Boxes changed or drawn by
+   hand are kept as they are when the picture is looked at again.
+
 Good to know:
 
 - Everything runs on your own computer. The two models (YuNet for finding

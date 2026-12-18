@@ -90,6 +90,10 @@ def db() -> sqlite3.Connection:
                 CREATE INDEX IF NOT EXISTS faces_name ON faces(name);
                 CREATE TABLE IF NOT EXISTS rejected(face INTEGER, name TEXT, PRIMARY KEY(face, name));
             """)
+            # manual=1: a box drawn or adjusted by hand; kept as it is when the picture is looked at again
+            if "manual" not in [r[1] for r in _con.execute("PRAGMA table_info(faces)")]:
+                _con.execute("ALTER TABLE faces ADD COLUMN manual INTEGER NOT NULL DEFAULT 0")
+                _con.commit()
         return _con
 
 
@@ -273,20 +277,24 @@ def scan(p: Path, redo: bool = False, in_file: dict | None = None) -> bool:
     if row and row[1] == fp and not redo:
         W, H = row[2], row[3]
         with _db_lock:
-            old = [dict(zip(("id", "x", "y", "w", "h", "name", "state"), r)) for r in con.execute(
-                "SELECT id, x, y, w, h, name, state FROM faces WHERE path=?", (key,))]
+            old = [dict(zip(("id", "x", "y", "w", "h", "name", "state", "manual"), r)) for r in con.execute(
+                "SELECT id, x, y, w, h, name, state, manual FROM faces WHERE path=?", (key,))]
         new = None
     else:
         W, H, new = detect(p)
         with _db_lock:
-            old = [dict(zip(("id", "x", "y", "w", "h", "name", "state"), r)) for r in con.execute(
-                "SELECT id, x, y, w, h, name, state FROM faces WHERE path=?", (key,))]
+            old = [dict(zip(("id", "x", "y", "w", "h", "name", "state", "manual"), r)) for r in con.execute(
+                "SELECT id, x, y, w, h, name, state, manual FROM faces WHERE path=?", (key,))]
     if in_file is None:
         in_file = _exiftool_json([p]).get(key)
     with _db_lock:
         if new is not None:  # found anew: carry names and "not a face" marks over
-            con.execute("DELETE FROM faces WHERE path=?", (key,))
+            con.execute("DELETE FROM faces WHERE path=? AND manual=0", (key,))
+            hand = [o for o in old if o["manual"]]  # boxes drawn by hand stay as they are
+            old = [o for o in old if not o["manual"]]
             for f in new:
+                if any(_iou(m, f) > 0.3 for m in hand):
+                    continue
                 prev = max(old, key=lambda o: _iou(o, f), default=None)
                 keep = prev if prev and _iou(prev, f) > 0.4 else None
                 con.execute("INSERT INTO faces(path, x, y, w, h, px, score, emb, name, state) "
@@ -309,7 +317,7 @@ def scan(p: Path, redo: bool = False, in_file: dict | None = None) -> bool:
             for f in faces:
                 if f["state"] == "named" and f["id"] not in matched:
                     con.execute("UPDATE faces SET name=NULL, state='new' WHERE id=?", (f["id"],))
-            con.execute("DELETE FROM faces WHERE path=? AND emb IS NULL AND state!='named'", (key,))
+            con.execute("DELETE FROM faces WHERE path=? AND emb IS NULL AND state!='named' AND manual=0", (key,))
         con.execute("INSERT OR REPLACE INTO pictures(path, mtime, fp, w, h) VALUES (?,?,?,?,?)",
                     (key, st.st_mtime_ns, fp, W, H))
         con.commit()
@@ -363,24 +371,26 @@ def faces_of(p: Path, hidden: bool = False) -> list[dict]:
     """The faces of a picture; with HIDDEN also those marked 'not a face'."""
     key = str(p.resolve())
     with _db_lock:
-        rows = db().execute("SELECT id, x, y, w, h, px, name, state, emb IS NOT NULL FROM faces "
+        rows = db().execute("SELECT id, x, y, w, h, px, name, state, emb IS NOT NULL, manual FROM faces "
                             "WHERE path=? AND (state!='ignored' OR ?) ORDER BY x", (key, hidden)).fetchall()
     sugg = suggestions([r[0] for r in rows if r[7] == "new" and r[8]])
     return [{"id": i, "x": x, "y": y, "w": w, "h": h, "name": n if s == "named" else None,
-             "suggest": sugg.get(i, (None,))[0], **({"hidden": True} if s == "ignored" else {})}
-            for i, x, y, w, h, px, n, s, _ in rows]
+             "suggest": sugg.get(i, (None,))[0], **({"hidden": True} if s == "ignored" else {}),
+             **({"manual": True} if m else {})}
+            for i, x, y, w, h, px, n, s, _, m in rows]
 
 
-def snapshot(face_ids) -> list:
-    """How these faces are now, for undoing a change: [[id, name, state, [rejected names]]]."""
+def snapshot(face_ids) -> list[dict]:
+    """How these faces are now, for undoing a change."""
     out = []
     with _db_lock:
         con = db()
         for fid in face_ids:
-            row = con.execute("SELECT name, state FROM faces WHERE id=?", (int(fid),)).fetchone()
+            row = con.execute("SELECT name, state, x, y, w, h, manual FROM faces WHERE id=?", (int(fid),)).fetchone()
             if row:
                 rej = [n for (n,) in con.execute("SELECT name FROM rejected WHERE face=?", (int(fid),))]
-                out.append([int(fid), row[0], row[1], rej])
+                out.append({"id": int(fid), "name": row[0], "state": row[1], "box": list(row[2:6]),
+                            "manual": row[6], "rejected": rej})
     return out
 
 
@@ -389,21 +399,108 @@ def restore(snap: list) -> dict[str, tuple[list, list]]:
     con = db()
     paths: dict[str, list] = {}
     with _db_lock:
-        for fid, name, state, rej in snap:
-            if state not in ("new", "named", "ignored"):
-                continue
-            row = con.execute("SELECT path FROM faces WHERE id=?", (int(fid),)).fetchone()
+        for f in snap:
+            fid = int(f["id"])
+            row = con.execute("SELECT path FROM faces WHERE id=?", (fid,)).fetchone()
             if not row:
                 continue
             if row[0] not in paths:
                 paths[row[0]] = [n for (n,) in con.execute(
                     "SELECT name FROM faces WHERE path=? AND state='named' ORDER BY x", (row[0],))]
-            con.execute("UPDATE faces SET name=?, state=? WHERE id=?",
-                        (str(name) if state == "named" and name else None, state, int(fid)))
-            con.execute("DELETE FROM rejected WHERE face=?", (int(fid),))
-            con.executemany("INSERT OR IGNORE INTO rejected VALUES (?,?)", [(int(fid), str(n)) for n in rej])
+            con.execute("DELETE FROM rejected WHERE face=?", (fid,))
+            if f.get("delete"):  # a box that was added: take it away
+                con.execute("DELETE FROM faces WHERE id=?", (fid,))
+                continue
+            state, name = f["state"], f["name"]
+            if state not in ("new", "named", "ignored"):
+                continue
+            x, y, w, h = (float(v) for v in f["box"])
+            con.execute("UPDATE faces SET name=?, state=?, x=?, y=?, w=?, h=?, manual=? WHERE id=?",
+                        (str(name) if state == "named" and name else None, state, x, y, w, h,
+                         int(bool(f.get("manual"))), fid))
+            con.executemany("INSERT OR IGNORE INTO rejected VALUES (?,?)", [(fid, str(n)) for n in f["rejected"]])
         con.commit()
     return {path: (old, write_names(Path(path))) for path, old in paths.items()}
+
+
+def _clip_box(box) -> tuple[float, float, float, float]:
+    x, y, w, h = (float(v) for v in box)
+    x, y = min(max(x, 0.0), 0.99), min(max(y, 0.0), 0.99)
+    return x, y, max(min(w, 1 - x), 0.005), max(min(h, 1 - y), 0.005)
+
+
+def embed_box(p: Path, box) -> tuple[bytes | None, float]:
+    """(face print, size in work pixels) for a box drawn by hand: look for a
+    face in and around it, more leniently than when scanning. No print if
+    none is found; the box can still be named."""
+    import cv2
+    import numpy as np
+    x, y, w, h = box
+    with Image.open(p) as im:
+        im.draft("RGB", (WORK, WORK))
+        im = ImageOps.exif_transpose(im).convert("RGB")
+    im.thumbnail((WORK, WORK))
+    W, H = im.size
+    px = min(w * W, h * H)
+    m = 0.5  # room around the box, so that the whole face is in view
+    c = (int(max((x - w * m) * W, 0)), int(max((y - h * m) * H, 0)),
+         int(min((x + w * (1 + m)) * W, W)), int(min((y + h * (1 + m)) * H, H)))
+    if c[2] - c[0] < 8 or c[3] - c[1] < 8:
+        return None, px
+    crop = im.crop(c)
+    k = 320 / max(crop.size)  # small faces are found better a bit enlarged
+    if k > 1:
+        crop = crop.resize((round(crop.width * k), round(crop.height * k)), Image.LANCZOS)
+    else:
+        k = 1
+    a = cv2.cvtColor(np.asarray(crop), cv2.COLOR_RGB2BGR)
+    want = {"x": (x * W - c[0]) * k, "y": (y * H - c[1]) * k, "w": w * W * k, "h": h * H * k}
+    box_of = lambda r: {"x": float(r[0]), "y": float(r[1]), "w": float(r[2]), "h": float(r[3])}
+    with _model_lock:
+        det, rec = _models_ready()
+        det.setInputSize((a.shape[1], a.shape[0]))
+        det.setScoreThreshold(0.3)
+        try:
+            _, found = det.detect(a)
+        finally:
+            det.setScoreThreshold(MIN_SCORE)
+        best = max(([] if found is None else found), key=lambda r: _iou(box_of(r), want), default=None)
+        if best is None or _iou(box_of(best), want) < 0.2:
+            return None, px
+        emb = rec.feature(rec.alignCrop(a, best)).astype("float32").ravel()
+    emb /= np.linalg.norm(emb) or 1
+    return emb.tobytes(), px
+
+
+def add_face(p: Path, box) -> int:
+    """A face box drawn by hand; returns its id."""
+    p = p.resolve()
+    scan(p)
+    box = _clip_box(box)
+    emb, px = embed_box(p, box)
+    with _db_lock:
+        cur = db().execute("INSERT INTO faces(path, x, y, w, h, px, score, emb, state, manual) "
+                           "VALUES (?,?,?,?,?,?,NULL,?,'new',1)", (str(p), *box, px, emb))
+        db().commit()
+        return cur.lastrowid
+
+
+def set_box(fid: int, box) -> dict[str, tuple[list, list]]:
+    """Move or resize a face box; a named face is rewritten in its file."""
+    box = _clip_box(box)
+    with _db_lock:
+        row = db().execute("SELECT path, state, emb IS NULL FROM faces WHERE id=?", (int(fid),)).fetchone()
+    if not row:
+        return {}
+    emb, px = embed_box(Path(row[0]), box) if row[2] else (None, 0)  # no print yet: try again
+    with _db_lock:
+        old = [n for (n,) in db().execute(
+            "SELECT name FROM faces WHERE path=? AND state='named' ORDER BY x", (row[0],))]
+        db().execute("UPDATE faces SET x=?, y=?, w=?, h=?, manual=1 WHERE id=?", (*box, int(fid)))
+        if emb:
+            db().execute("UPDATE faces SET emb=?, px=? WHERE id=?", (emb, px, int(fid)))
+        db().commit()
+    return {row[0]: (old, write_names(Path(row[0])))} if row[1] == "named" else {}
 
 
 def set_names(changes: dict[int, str | None]) -> dict[str, tuple[list, list]]:
@@ -429,7 +526,8 @@ def set_names(changes: dict[int, str | None]) -> dict[str, tuple[list, list]]:
                     con.execute("INSERT OR IGNORE INTO rejected VALUES (?,?)", (int(fid), row[1]))
                 con.execute("UPDATE faces SET name=NULL, state='new' WHERE id=?", (int(fid),))
             # a box read from the file but not recognisable: hide it rather than keep an empty box
-            con.execute("UPDATE faces SET state='ignored' WHERE id=? AND emb IS NULL AND state='new'", (int(fid),))
+            con.execute("UPDATE faces SET state='ignored' WHERE id=? AND emb IS NULL AND state='new' AND manual=0",
+                        (int(fid),))
         con.commit()
     out = {}
     for path, old in paths.items():
